@@ -96,7 +96,7 @@ describe('ProfileService Comprehensive Management', () => {
           tag: 'proxy-out',
           server: '203.0.113.10',
           tls: {
-            server_name: 'dl.google.com',
+            server_name: 'example.org',
             reality: {
               short_id: 'a1b2c3d4'
             }
@@ -122,7 +122,7 @@ describe('ProfileService Comprehensive Management', () => {
     expect(diskContent.route.find_process).toBe(true)
     expect(diskContent.inbounds[0].address).toEqual(['172.19.0.1/30'])
     expect(diskContent.inbounds[0].stack).toBe('system')
-    expect(diskContent.outbounds[0].tls.server_name).toBe('example.org')
+    expect(diskContent.outbounds[0].tls.server_name).toBe('github.com')
     expect(diskContent.outbounds[0].tls.reality.short_id).toBe('a1b2c3d4')
 
     const rules = diskContent.route.rules as Record<string, unknown>[]
@@ -134,13 +134,13 @@ describe('ProfileService Comprehensive Management', () => {
   })
 
   it('should immediately migrate legacy Reality parameters when importing VLESS link', () => {
-    const legacyUrl = 'vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?type=tcp&security=reality&pbk=TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000&fp=chrome&sni=dl.google.com&sid=a1b2c3d4&flow=xtls-rprx-vision#Legacy-Link'
+    const legacyUrl = 'vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?type=tcp&security=reality&pbk=TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000&fp=chrome&sni=example.org&sid=a1b2c3d4&flow=xtls-rprx-vision#Legacy-Link'
     const imported = profileService.importVlessLink(legacyUrl, 'home')
     expect(imported.success).toBe(true)
     const profile = imported.profile!
 
     const diskContent = JSON.parse(fs.readFileSync(profile.path, 'utf-8'))
-    expect(diskContent.outbounds[0].tls.server_name).toBe('example.org')
+    expect(diskContent.outbounds[0].tls.server_name).toBe('github.com')
     expect(diskContent.outbounds[0].tls.reality.short_id).toBe('a1b2c3d4')
     expect(diskContent.outbounds[0].tls.reality.public_key).toBe('TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000')
     expect(diskContent.inbounds[0].stack).toBe('system')
