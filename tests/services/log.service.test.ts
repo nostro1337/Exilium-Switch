@@ -101,4 +101,25 @@ describe('LogService Ring Buffer & Parser', () => {
     expect(entry.text).toBe('Trigger rotation entry')
     expect((logService as any).sessionBytesWritten).toBeLessThan((logService as any).maxSessionFileBytes)
   })
+
+  it('should prune old session log files keeping only the latest N files and close stream cleanly', async () => {
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const tmpLogsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exilium-log-prune-'))
+    try {
+      for (let i = 0; i < 6; i++) {
+        const f = path.join(tmpLogsDir, `exilium-session-2026-01-0${i + 1}.log`)
+        fs.writeFileSync(f, `log ${i}`, 'utf-8')
+        const t = new Date(Date.now() - (6 - i) * 10000)
+        fs.utimesSync(f, t, t)
+      }
+      const deleted = logService.pruneOldSessionLogs(tmpLogsDir, 3)
+      expect(deleted).toBe(3)
+      expect(fs.readdirSync(tmpLogsDir)).toHaveLength(3)
+      expect(() => logService.closeSessionFile()).not.toThrow()
+    } finally {
+      fs.rmSync(tmpLogsDir, { recursive: true, force: true })
+    }
+  })
 })

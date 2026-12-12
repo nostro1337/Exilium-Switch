@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 
 const eventListeners: Record<string, Function> = {}
 let mockWindowInstance: any
+let lastWindowOptions: any
+let mockTrayInstance: any
 
 vi.mock('electron', () => {
   class MockBrowserWindow {
@@ -30,7 +32,8 @@ vi.mock('electron', () => {
       openDevTools: vi.fn(),
       send: vi.fn()
     }
-    constructor() {
+    constructor(opts?: any) {
+      lastWindowOptions = opts
       mockWindowInstance = this
     }
   }
@@ -43,6 +46,9 @@ vi.mock('electron', () => {
     public on = vi.fn((event: string, cb: Function) => {
       eventListeners[`tray:${event}`] = cb
     })
+    constructor() {
+      mockTrayInstance = this
+    }
   }
 
   return {
@@ -52,14 +58,22 @@ vi.mock('electron', () => {
       buildFromTemplate: vi.fn((template) => template)
     },
     nativeImage: {
+      createEmpty: vi.fn(() => ({
+        addRepresentation: vi.fn(),
+        isEmpty: vi.fn(() => false)
+      })),
       createFromPath: vi.fn(() => ({
-        resize: vi.fn(() => ({}))
+        isEmpty: vi.fn(() => false),
+        resize: vi.fn(() => ({
+          toPNG: vi.fn(() => Buffer.from('png')),
+          isEmpty: vi.fn(() => false)
+        }))
       }))
     },
     app: {
       getPath: vi.fn(() => 'C:\\MockAppData'),
       getAppPath: vi.fn(() => 'C:\\MockAppPath'),
-      getVersion: vi.fn(() => '1.6.2'),
+      getVersion: vi.fn(() => '2.0.0'),
       quit: vi.fn()
     }
   }
@@ -80,20 +94,29 @@ describe('WindowManager & TrayManager Full Lifecycle', () => {
     trayManager = TrayManager.getInstance()
   })
 
-  it('should create BrowserWindow and handle window events', () => {
+  it('should create BrowserWindow with sandbox: true, show: false, and defer showAndFocus until ready-to-show', () => {
     const win = windowManager.createWindow()
     expect(win).toBeDefined()
     expect(windowManager.getWindow()).toBe(win)
+    expect(lastWindowOptions.show).toBe(false)
+    expect(lastWindowOptions.webPreferences.sandbox).toBe(true)
+    expect(lastWindowOptions.webPreferences.contextIsolation).toBe(true)
+    expect(lastWindowOptions.webPreferences.nodeIntegration).toBe(false)
 
-    // Trigger ready-to-show
+    // Calling showAndFocus before ready-to-show must NOT flash window synchronously
+    windowManager.showAndFocus()
+    expect(win.show).not.toHaveBeenCalled()
+
+    // Trigger ready-to-show -> now window shows & focuses
     if (eventListeners['once:ready-to-show']) {
       eventListeners['once:ready-to-show']()
     }
-
-    // Trigger showAndFocus
-    windowManager.showAndFocus()
     expect(win.show).toHaveBeenCalled()
     expect(win.focus).toHaveBeenCalled()
+
+    // Trigger showAndFocus after ready-to-show
+    windowManager.showAndFocus()
+    expect(win.restore).toHaveBeenCalled()
 
     // Trigger maximize and unmaximize
     if (eventListeners['on:maximize']) {
@@ -124,16 +147,28 @@ describe('WindowManager & TrayManager Full Lifecycle', () => {
     trayManager.createTray()
     expect(trayManager).toBeDefined()
 
+    const prevDev = process.env.EXILIUM_DEV_BUILD
+    process.env.EXILIUM_DEV_BUILD = 'true'
     trayManager.updateTrayMenu(true)
+    expect(mockTrayInstance.setToolTip).toHaveBeenCalledWith(expect.stringContaining('[DEV BUILD]'))
     trayManager.updateTrayMenu(false)
+    process.env.EXILIUM_DEV_BUILD = prevDev
 
-    // Execute context menu click handlers for comprehensive coverage
+    // Execute context menu & submenu click handlers for comprehensive coverage
     const buildFromTemplateMock = vi.mocked(Menu.buildFromTemplate)
     const lastCall = buildFromTemplateMock.mock.calls[buildFromTemplateMock.mock.calls.length - 1]
     if (lastCall && Array.isArray(lastCall[0])) {
+      expect(JSON.stringify(lastCall[0])).not.toContain('Resident Shield')
       for (const item of lastCall[0]) {
         if (typeof (item as any).click === 'function') {
           await (item as any).click()
+        }
+        if (Array.isArray((item as any).submenu)) {
+          for (const sub of (item as any).submenu) {
+            if (typeof sub.click === 'function') {
+              await sub.click()
+            }
+          }
         }
       }
     }

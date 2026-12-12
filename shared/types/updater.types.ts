@@ -10,3 +10,11 @@ export interface UpdateProgress {
   transferred: number
   total: number
 }
+
+export interface ReleaseNoteItem {
+  version: string
+  name: string
+  date: string
+  body: string
+  url: string
+}

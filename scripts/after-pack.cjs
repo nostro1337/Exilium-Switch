@@ -8,7 +8,7 @@ exports.default = async function (context) {
   const appOutDir = context.appOutDir;
   const exePath = path.join(appOutDir, 'Exilium Switch.exe');
   const iconPath = path.resolve(__dirname, '../build/icon.ico');
-  const version = context.packager?.appInfo?.version || '1.6.2';
+  const version = context.packager?.appInfo?.version || '2.0.0';
 
   // Ensure app-update.yml exists in resources
   const updateYmlSource = path.resolve(__dirname, '../build/app-update.yml');
@@ -25,6 +25,10 @@ exports.default = async function (context) {
   const iconPngSrc = path.resolve(__dirname, '../build/icon.png');
   if (fs.existsSync(iconIcoSrc)) fs.copyFileSync(iconIcoSrc, path.join(resDir, 'icon.ico'));
   if (fs.existsSync(iconPngSrc)) fs.copyFileSync(iconPngSrc, path.join(resDir, 'icon.png'));
+  for (const trayName of ['tray-icon.png', 'tray-icon-16.png', 'tray-icon-20.png', 'tray-icon-24.png', 'tray-icon-32.png', 'tray-icon-48.png']) {
+    const src = path.resolve(__dirname, '../build', trayName);
+    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(resDir, trayName));
+  }
 
   // Find rcedit-x64.exe
   let rceditPath = null;

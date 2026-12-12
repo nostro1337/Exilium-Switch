@@ -1,143 +1,233 @@
-import { useState, useEffect } from 'react'
-import { TitleBar } from './components/TitleBar'
-import { MasterSwitch } from './components/MasterSwitch'
-import { ResidentWidgets } from './components/ResidentWidgets'
-import { LogConsole } from './components/LogConsole'
-import { SettingsModal } from './components/SettingsModal'
-import { ProfileSelector } from './components/ProfileSelector'
-import { UpdateModal } from './components/UpdateModal'
-import { SystemDiagnosisModal } from './components/SystemDiagnosisModal'
+import { useCallback, useEffect, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import type { AppMode } from '../shared/types'
+import { TitleBar } from './components/layout/TitleBar'
+import { BottomDock, type AppTab } from './components/layout/BottomDock'
+import { ToastProvider } from './components/ui/ToastProvider'
+import { WinterSnowfall } from './components/ui/WinterAtmosphere'
+import { UpdateDialog } from './components/dialogs/UpdateDialog'
+import { DiagnosisDialog } from './components/dialogs/DiagnosisDialog'
+import { HomeView } from './views/HomeView'
+import { ProfilesView } from './views/ProfilesView'
+import { LogsView } from './views/LogsView'
+import { SettingsView } from './views/SettingsView'
 import { useVpnStatus } from './hooks/useVpnStatus'
 import { useSettings } from './hooks/useSettings'
-import type { AppMode } from '../shared/types'
+import { useProfiles } from './hooks/useProfiles'
+import { useLogs } from './hooks/useLogs'
+import { useSpeedtest } from './hooks/useSpeedtest'
+import { useServicesHealth } from './hooks/useServicesHealth'
+import { useUpdater } from './hooks/useUpdater'
+import { useWindowState } from './hooks/useWindowState'
 
-export function App() {
-  const { status, toggleVpn, setMode } = useVpnStatus()
-  const { settings, reloadSettings } = useSettings()
+const TAB_SHORTCUTS: Record<string, AppTab> = {
+  '1': 'home',
+  '2': 'profiles',
+  '3': 'logs',
+  '4': 'settings'
+}
 
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [logsOpen, setLogsOpen] = useState(false)
-  const [profilesOpen, setProfilesOpen] = useState(false)
-  const [updateModalOpen, setUpdateModalOpen] = useState(false)
-  const [diagnosisOpen, setDiagnosisOpen] = useState(false)
-  const [appVersion, setAppVersion] = useState('1.6.2')
+function AppShell() {
+  const [activeTab, setActiveTab] = useState<AppTab>('home')
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
+  const [diagnosisDialogOpen, setDiagnosisDialogOpen] = useState(false)
 
+  const { isMaximized, material, isDev } = useWindowState()
+  const { status, isToggling, isSwitchingMode, toggleVpn, setMode, refreshStatus } = useVpnStatus()
+  const { settings, reloadSettings, updateSettings } = useSettings()
   const currentMode: AppMode = (status.appMode || settings.appMode || 'home') as AppMode
 
+  const { profiles, reload: reloadProfiles, selectProfile } = useProfiles(currentMode)
+  const { logs, unreadErrors, clearLogs } = useLogs(activeTab === 'logs')
+  const speedtest = useSpeedtest()
+  const servicesHealth = useServicesHealth(
+    status.isRunning,
+    `${currentMode}:${status.activeProfileId || status.activeProfileName || ''}`
+  )
+  const updater = useUpdater()
+
+  // Listen for native tray / notification modal triggers
   useEffect(() => {
-    window.electronAPI?.getAppVersion?.().then((v) => {
-      if (v) setAppVersion(v)
+    const unsubUpdate = window.electronAPI?.onOpenUpdateModal?.(() => {
+      setDiagnosisDialogOpen(false)
+      setUpdateDialogOpen(true)
     })
+    const unsubDiag = window.electronAPI?.onOpenDiagnosisModal?.(() => {
+      setUpdateDialogOpen(false)
+      setDiagnosisDialogOpen(true)
+    })
+    return () => {
+      unsubUpdate?.()
+      unsubDiag?.()
+    }
   }, [])
 
-  // Listen for update notification click
+  // Keyboard shortcuts: Ctrl+1..4 for instant tab switching
   useEffect(() => {
-    const unsub = window.electronAPI?.onOpenUpdateModal?.(() => {
-      setSettingsOpen(false)
-      setLogsOpen(false)
-      setProfilesOpen(false)
-      setDiagnosisOpen(false)
-      setUpdateModalOpen(true)
-    })
-    return () => unsub?.()
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.altKey || e.shiftKey) return
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return
+      }
+      const nextTab = TAB_SHORTCUTS[e.key]
+      if (nextTab) {
+        e.preventDefault()
+        setActiveTab(nextTab)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
   }, [])
 
-  const handleSelectMode = async (mode: AppMode) => {
-    if (status.isRunning) return
-    await setMode(mode)
-  }
+  const handleProfilesMutated = useCallback(async () => {
+    await Promise.all([reloadProfiles(), refreshStatus()])
+    reloadSettings()
+  }, [reloadProfiles, refreshStatus, reloadSettings])
+
+  const handleSwitchMode = useCallback(
+    async (mode: AppMode) => {
+      const res = await setMode(mode)
+      await reloadProfiles()
+      reloadSettings()
+      return res
+    },
+    [setMode, reloadProfiles, reloadSettings]
+  )
+
+  const handleQuickSelectProfile = useCallback(
+    async (profileId: string) => {
+      const res = await selectProfile(profileId)
+      await refreshStatus()
+      reloadSettings()
+      return res
+    },
+    [selectProfile, refreshStatus, reloadSettings]
+  )
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#09090b] text-white relative overflow-hidden select-none">
-      {/* Titlebar */}
+    <div
+      data-material={material}
+      className="app-canvas flex flex-col h-screen w-screen text-white relative overflow-hidden select-none"
+    >
+      <WinterSnowfall enabled={settings.winterTheme !== false} />
+
       <TitleBar
-        isRunning={status.isRunning}
-        onToggleSettings={() => setSettingsOpen(true)}
-        onToggleLogs={() => setLogsOpen(!logsOpen)}
-        onToggleProfiles={() => setProfilesOpen(!profilesOpen)}
-        onCheckUpdates={() => {
-          setSettingsOpen(false)
-          setLogsOpen(false)
-          setProfilesOpen(false)
-          setDiagnosisOpen(false)
-          setUpdateModalOpen(true)
+        isMaximized={isMaximized}
+        isDev={isDev}
+        isVpnRunning={status.isRunning}
+        hasUpdateBadge={updater.hasUpdateBadge}
+        onOpenUpdates={() => {
+          setDiagnosisDialogOpen(false)
+          setUpdateDialogOpen(true)
         }}
-        logsOpen={logsOpen}
-        profilesOpen={profilesOpen}
+        onOpenDiagnosis={() => {
+          setUpdateDialogOpen(false)
+          setDiagnosisDialogOpen(true)
+        }}
       />
 
-      {/* Main Content Area */}
-      <main className="flex-1 flex flex-col justify-between py-2 z-10 overflow-y-auto w-full max-w-4xl px-2 sm:px-6 mx-auto transition-all duration-300">
-        {/* Central Master Switch & Mode Selector */}
-        <MasterSwitch
-          isRunning={status.isRunning}
-          uptimeSeconds={status.uptimeSeconds}
-          activeProfileName={status.activeProfileName}
-          currentMode={currentMode}
-          onToggle={async () => { await toggleVpn() }}
-          onSelectMode={handleSelectMode}
-          onOpenDiagnosis={() => setDiagnosisOpen(true)}
-          onOpenProfiles={() => setProfilesOpen(true)}
-        />
+      {/* Main Animated Screen Area */}
+      <main className="flex-1 min-h-0 relative overflow-hidden">
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.div
+            key={activeTab}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+            className="h-full w-full"
+          >
+            {activeTab === 'home' && (
+              <HomeView
+                status={status}
+                settings={settings}
+                currentMode={currentMode}
+                profiles={profiles}
+                isToggling={isToggling}
+                isSwitchingMode={isSwitchingMode}
+                speedtestProgress={speedtest.progress}
+                speedtestResult={speedtest.result}
+                speedtestRunning={speedtest.isRunning}
+                servicesHealth={servicesHealth.health}
+                servicesChecking={servicesHealth.checking}
+                onToggleVpn={toggleVpn}
+                onSwitchMode={handleSwitchMode}
+                onSelectProfile={handleQuickSelectProfile}
+                onRunSpeedtest={speedtest.runSpeedtest}
+                onCancelSpeedtest={speedtest.cancelSpeedtest}
+                onCheckServices={servicesHealth.checkNow}
+                onOpenProfilesTab={() => setActiveTab('profiles')}
+                onOpenDiagnosis={() => setDiagnosisDialogOpen(true)}
+              />
+            )}
 
-        {/* Resident Widgets Block */}
-        <ResidentWidgets
-          isRunning={status.isRunning}
-          currentZone={status.currentZone}
-          fakeZone={settings.fakeZone}
-          realZone={settings.realZone}
-          lfsvcStatus={status.lfsvcStatus}
-          currentMode={currentMode}
-        />
+            {activeTab === 'profiles' && (
+              <ProfilesView
+                activeAppMode={currentMode}
+                isVpnRunning={status.isRunning}
+                onProfilesMutated={handleProfilesMutated}
+              />
+            )}
 
-        {/* Footer info badge */}
-        <footer className="px-4 py-2 mt-auto text-center flex items-center justify-center">
-          <p className="text-[11px] tracking-widest uppercase font-mono font-semibold nostro-shimmer cursor-default transition-transform duration-300 hover:scale-[1.02]">
-            Exilium Resident Shield By Nostro
-          </p>
-        </footer>
+            {activeTab === 'logs' && (
+              <LogsView logs={logs} onClearLogs={clearLogs} />
+            )}
+
+            {activeTab === 'settings' && (
+              <SettingsView
+                settings={settings}
+                currentVersion={updater.currentVersion}
+                hasUpdateBadge={updater.hasUpdateBadge}
+                onUpdateSettings={updateSettings}
+                onOpenUpdates={() => setUpdateDialogOpen(true)}
+              />
+            )}
+          </motion.div>
+        </AnimatePresence>
       </main>
 
-      {/* Logs Console Overlay */}
-      <LogConsole isOpen={logsOpen} onClose={() => setLogsOpen(false)} />
+      <BottomDock
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        unreadErrors={unreadErrors}
+        winterTheme={settings.winterTheme !== false}
+      />
 
-      {/* Profile Selector Modal */}
-      <ProfileSelector
-        isOpen={profilesOpen}
-        isRunning={status.isRunning}
+      {/* Context Dialogs */}
+      <UpdateDialog
+        isOpen={updateDialogOpen}
+        onClose={() => setUpdateDialogOpen(false)}
+        currentVersion={updater.currentVersion}
+        state={updater.state}
+        updateInfo={updater.updateInfo}
+        progress={updater.progress}
+        errorMessage={updater.errorMessage}
+        releases={updater.releases}
+        releasesLoading={updater.releasesLoading}
+        releasesError={updater.releasesError}
+        onCheckUpdates={updater.checkForUpdates}
+        onStartDownload={updater.startDownload}
+        onQuitAndInstall={updater.quitAndInstall}
+        onLoadReleaseNotes={updater.loadReleaseNotes}
+      />
+
+      <DiagnosisDialog
+        isOpen={diagnosisDialogOpen}
         currentMode={currentMode}
-        onModeChange={handleSelectMode}
-        onClose={() => setProfilesOpen(false)}
-      />
-
-      {/* System Mode Auto-Diagnosis Modal */}
-      <SystemDiagnosisModal
-        isOpen={diagnosisOpen}
-        currentMode={currentMode}
-        onClose={() => setDiagnosisOpen(false)}
-        onApplyMode={handleSelectMode}
-      />
-
-      {/* Settings Modal */}
-      <SettingsModal
-        isOpen={settingsOpen}
-        onClose={() => {
-          setSettingsOpen(false)
-          reloadSettings()
-        }}
-        onCheckUpdates={() => {
-          setSettingsOpen(false)
-          setUpdateModalOpen(true)
-        }}
-      />
-
-      {/* Update Center Modal */}
-      <UpdateModal
-        isOpen={updateModalOpen}
-        currentVersion={appVersion}
-        onClose={() => setUpdateModalOpen(false)}
+        isVpnRunning={status.isRunning}
+        onClose={() => setDiagnosisDialogOpen(false)}
+        onApplyMode={handleSwitchMode}
       />
     </div>
+  )
+}
+
+export function App() {
+  return (
+    <ToastProvider>
+      <AppShell />
+    </ToastProvider>
   )
 }
 

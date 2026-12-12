@@ -1,9 +1,41 @@
-import { app, BrowserWindow, Notification } from 'electron'
+import { app, BrowserWindow } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import { LogService } from './log.service'
 import { SingBoxService } from './singbox.service'
-import { ensureCachedIcons, isDevBuild } from '../utils/paths'
+import { NotificationService } from './notification.service'
+import { isDevBuild } from '../utils/paths'
 import { IPC_CHANNELS } from '../../shared/ipc-channels'
+import type { ReleaseNoteItem } from '../../shared/types'
+
+/**
+ * Compare two semver version strings (e.g. "1.6.5", "v1.7.0", "2.0.0-beta.1").
+ * Returns > 0 if a > b, 0 if equal, < 0 if a < b.
+ */
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => {
+    const cleaned = (v || '').trim().replace(/^v/i, '')
+    const [corePart, prePart = ''] = cleaned.split('-', 2)
+    const nums = corePart.split('.').map(n => {
+      const parsed = parseInt(n, 10)
+      return Number.isFinite(parsed) ? parsed : 0
+    })
+    while (nums.length < 3) nums.push(0)
+    return { major: nums[0], minor: nums[1], patch: nums[2], pre: prePart }
+  }
+
+  const va = parse(a)
+  const vb = parse(b)
+
+  if (va.major !== vb.major) return va.major - vb.major
+  if (va.minor !== vb.minor) return va.minor - vb.minor
+  if (va.patch !== vb.patch) return va.patch - vb.patch
+
+  // Release without pre-release tag is newer than pre-release of the same core version
+  if (!va.pre && vb.pre) return 1
+  if (va.pre && !vb.pre) return -1
+  if (va.pre === vb.pre) return 0
+  return va.pre.localeCompare(vb.pre, undefined, { numeric: true })
+}
 
 export class UpdaterService {
   private static instance: UpdaterService
@@ -18,6 +50,13 @@ export class UpdaterService {
       UpdaterService.instance = new UpdaterService()
     }
     return UpdaterService.instance
+  }
+
+  private sendToWindow(channel: string, ...args: unknown[]): void {
+    const win = this.getMainWindow?.()
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(channel, ...args)
+    }
   }
 
   public init(windowResolver: () => BrowserWindow | null): void {
@@ -44,31 +83,25 @@ export class UpdaterService {
     const logService = LogService.getInstance()
 
     autoUpdater.on('checking-for-update', () => {
-      logService.addLog('[Updater] Проверка наличия обновлений на GitHub Releases...', 'info')
-      this.getMainWindow?.()?.webContents.send(IPC_CHANNELS.UPDATER_CHECKING)
+      logService.addLog('Проверка наличия обновлений...', 'info')
+      this.sendToWindow(IPC_CHANNELS.UPDATER_CHECKING)
     })
 
     autoUpdater.on('update-available', (info) => {
-      logService.addLog(`[Updater] Найдена новая версия: v${info.version}`, 'success')
-      this.getMainWindow?.()?.webContents.send(IPC_CHANNELS.UPDATER_AVAILABLE, {
+      logService.addLog(`Доступна новая версия Exilium Switch v${info.version}.`, 'success')
+      this.sendToWindow(IPC_CHANNELS.UPDATER_AVAILABLE, {
         version: info.version,
         releaseNotes: info.releaseNotes,
         releaseDate: info.releaseDate
       })
 
-      // Show native Windows notification if not notified for this version yet
       if (this.lastNotifiedVersion !== info.version) {
         this.lastNotifiedVersion = info.version
-        if (Notification.isSupported()) {
-          try {
-            const { pngPath, icoPath } = ensureCachedIcons()
-            const icon = pngPath || icoPath || undefined
-            const notification = new Notification({
-              title: 'Доступно обновление Exilium Switch',
-              body: `Вышла новая версия v${info.version}! Нажмите, чтобы открыть окно обновления.`,
-              icon
-            })
-            notification.on('click', () => {
+        NotificationService.getInstance().showNotification(
+          `Доступно обновление v${info.version}`,
+          'Нажмите, чтобы посмотреть изменения и установить новую версию.',
+          {
+            onClick: () => {
               const mainWindow = this.getMainWindow?.()
               if (mainWindow && !mainWindow.isDestroyed()) {
                 if (mainWindow.isMinimized()) mainWindow.restore()
@@ -76,29 +109,25 @@ export class UpdaterService {
                 mainWindow.focus()
                 mainWindow.webContents.send(IPC_CHANNELS.OPEN_UPDATE_MODAL)
               }
-            })
-            notification.show()
-          } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err)
-            console.warn('[Updater Notification Error]', msg)
+            }
           }
-        }
+        )
       }
     })
 
     autoUpdater.on('update-not-available', () => {
-      logService.addLog('[Updater] Установлена актуальная версия Exilium Switch.', 'info')
-      this.getMainWindow?.()?.webContents.send(IPC_CHANNELS.UPDATER_NOT_AVAILABLE)
+      logService.addLog('Установлена актуальная версия приложения.', 'info')
+      this.sendToWindow(IPC_CHANNELS.UPDATER_NOT_AVAILABLE)
     })
 
     autoUpdater.on('error', (err) => {
       const friendlyMsg = this.formatFriendlyError(err.message)
-      logService.addLog(`[Updater] Ошибка модуля обновлений: ${friendlyMsg}`, 'warn')
-      this.getMainWindow?.()?.webContents.send(IPC_CHANNELS.UPDATER_ERROR, { message: friendlyMsg })
+      logService.addLog(`Ошибка проверки обновлений: ${friendlyMsg}`, 'warn')
+      this.sendToWindow(IPC_CHANNELS.UPDATER_ERROR, { message: friendlyMsg })
     })
 
     autoUpdater.on('download-progress', (progressObj) => {
-      this.getMainWindow?.()?.webContents.send(IPC_CHANNELS.UPDATER_PROGRESS, {
+      this.sendToWindow(IPC_CHANNELS.UPDATER_PROGRESS, {
         percent: Math.round(progressObj.percent),
         bytesPerSecond: progressObj.bytesPerSecond,
         transferred: progressObj.transferred,
@@ -107,8 +136,8 @@ export class UpdaterService {
     })
 
     autoUpdater.on('update-downloaded', (info) => {
-      logService.addLog(`[Updater] Обновление v${info.version} успешно скачано и готово к установке.`, 'success')
-      this.getMainWindow?.()?.webContents.send(IPC_CHANNELS.UPDATER_DOWNLOADED, {
+      logService.addLog(`Обновление v${info.version} загружено и готово к установке.`, 'success')
+      this.sendToWindow(IPC_CHANNELS.UPDATER_DOWNLOADED, {
         version: info.version,
         releaseNotes: info.releaseNotes,
         releaseDate: info.releaseDate
@@ -123,9 +152,9 @@ export class UpdaterService {
         })
       }
       setTimeout(runCheck, 8000)
-      setInterval(runCheck, 30 * 60 * 1000) // Every 30 minutes
+      setInterval(runCheck, 30 * 60 * 1000)
     } else if (isDevBuild()) {
-      logService.addLog('[Updater] Автоматическая проверка обновлений отключена для DEV-билда.', 'info')
+      logService.writeTechnicalLog('Automatic update check disabled in DEV build.', 'info', 'system')
     }
   }
 
@@ -141,7 +170,7 @@ export class UpdaterService {
       lower.includes('econnrefused') ||
       lower.includes('net::')
     ) {
-      return 'Не удалось подключиться к серверу обновлений (GitHub). Для проверки и загрузки обновлений включите Resident Shield (VPN-соединение).'
+      return 'Не удалось подключиться к серверу обновлений. Включите VPN и повторите попытку.'
     }
     return rawError
   }
@@ -149,18 +178,27 @@ export class UpdaterService {
   public async checkForUpdates(): Promise<{ success: boolean; updateAvailable?: boolean; version?: string; error?: string }> {
     const logService = LogService.getInstance()
     try {
-      if (app.isPackaged) {
-        logService.addLog('[Updater] Запрос проверки обновлений на GitHub Releases...', 'info')
+      if (app.isPackaged && !isDevBuild()) {
+        logService.writeTechnicalLog('Checking for updates via GitHub Releases...', 'info', 'system')
         const result = await autoUpdater.checkForUpdates()
-        return { success: true, updateAvailable: !!result?.updateInfo, version: result?.updateInfo?.version }
+        const remoteVersion = result?.updateInfo?.version
+        const currentVersion = (app && typeof app.getVersion === 'function') ? app.getVersion() : '0.0.0'
+        const isNewer = Boolean(remoteVersion && compareSemver(remoteVersion, currentVersion) > 0)
+        return {
+          success: true,
+          updateAvailable: isNewer,
+          version: remoteVersion
+        }
       } else {
-        logService.addLog('[Updater] Проверка обновлений отключена в режиме разработки (Dev mode).', 'info')
+        logService.writeTechnicalLog('Update check skipped in DEV mode.', 'info', 'system')
+        this.sendToWindow(IPC_CHANNELS.UPDATER_NOT_AVAILABLE)
         return { success: true, updateAvailable: false, error: 'Dev mode' }
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       const friendlyMsg = this.formatFriendlyError(msg)
-      logService.addLog(`[Updater] Ошибка при проверке обновлений: ${friendlyMsg}`, 'warn')
+      logService.addLog(`Ошибка проверки обновлений: ${friendlyMsg}`, 'warn')
+      this.sendToWindow(IPC_CHANNELS.UPDATER_ERROR, { message: friendlyMsg })
       return { success: false, error: friendlyMsg }
     }
   }
@@ -168,12 +206,12 @@ export class UpdaterService {
   public async downloadUpdate(): Promise<{ success: boolean; error?: string }> {
     const logService = LogService.getInstance()
     try {
-      logService.addLog('[Updater] Начат процесс загрузки обновления...', 'info')
+      logService.addLog('Загрузка обновления...', 'info')
       await autoUpdater.downloadUpdate()
       return { success: true }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      logService.addLog(`[Updater] Ошибка скачивания обновления: ${msg}`, 'error')
+      logService.addLog(`Ошибка загрузки обновления: ${msg}`, 'error')
       return { success: false, error: msg }
     }
   }
@@ -181,17 +219,59 @@ export class UpdaterService {
   public async quitAndInstall(): Promise<void> {
     const logService = LogService.getInstance()
     try {
-      logService.addLog('[Updater] Запрос на установку обновления. Подготовка к безопасному перезапуску...', 'info')
+      logService.addLog('Подготовка к установке обновления...', 'info')
       const singboxService = SingBoxService.getInstance()
       const isRunning = await singboxService.isRunning()
       if (isRunning) {
-        logService.addLog('[Updater] Корректное отключение Resident Shield перед установкой...', 'info')
+        logService.addLog('Отключение VPN перед установкой обновления...', 'info')
         await singboxService.toggle(false)
       }
       autoUpdater.quitAndInstall(true, true)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      logService.addLog(`[Updater] Ошибка перезапуска и установки: ${msg}`, 'error')
+      logService.addLog(`Ошибка при установке обновления: ${msg}`, 'error')
+    }
+  }
+
+  public async fetchReleaseNotes(): Promise<{ success: boolean; releases: ReleaseNoteItem[]; error?: string }> {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 6000)
+      try {
+        const res = await fetch('https://api.github.com/repos/nostro1337/Exilium-Switch/releases?per_page=8', {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Exilium-Switch-Updater'
+          },
+          signal: controller.signal
+        })
+        if (!res.ok) {
+          return { success: false, releases: [], error: `GitHub API ответил кодом ${res.status}` }
+        }
+        const data = (await res.json()) as Array<{
+          tag_name?: string
+          name?: string
+          published_at?: string
+          body?: string
+          html_url?: string
+          draft?: boolean
+        }>
+        const releases: ReleaseNoteItem[] = (Array.isArray(data) ? data : [])
+          .filter((item) => !item.draft)
+          .map((item) => ({
+            version: (item.tag_name || '').replace(/^v/i, ''),
+            name: item.name || item.tag_name || 'Release',
+            date: item.published_at ? item.published_at.slice(0, 10) : '',
+            body: (item.body || '').trim(),
+            url: item.html_url || 'https://github.com/nostro1337/Exilium-Switch/releases'
+          }))
+        return { success: true, releases }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { success: false, releases: [], error: this.formatFriendlyError(msg) }
     }
   }
 }

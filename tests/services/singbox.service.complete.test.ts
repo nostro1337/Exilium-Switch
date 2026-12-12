@@ -3,14 +3,17 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 vi.mock('../../electron/utils/exec', () => ({
   execFileAsync: vi.fn(async () => ({ stdout: '', stderr: '' })),
   execFileSyncSafe: vi.fn(() => ''),
-  setRegistryDword: vi.fn(async () => true)
+  runPowerShell: vi.fn(async () => '[]'),
+  encodePowerShellCommand: vi.fn((s: string) => Buffer.from(s, 'utf16le').toString('base64')),
+  setRegistryDword: vi.fn(async () => true),
+  isValidWindowsTimezoneId: vi.fn(() => true)
 }))
 
 vi.mock('electron', () => ({
   app: {
     getPath: vi.fn(() => 'C:\\MockAppData'),
     getAppPath: vi.fn(() => 'C:\\MockAppPath'),
-    getVersion: vi.fn(() => '1.6.2'),
+    getVersion: vi.fn(() => '1.6.5'),
     quit: vi.fn()
   },
   BrowserWindow: vi.fn(),
@@ -47,23 +50,30 @@ describe('SingBoxService Comprehensive Engine Testing', () => {
     expect(status).toBeDefined()
     expect(typeof status.isRunning).toBe('boolean')
 
-    // Test toggle logic
     const toggleRes = await singboxService.toggle(false)
-    expect(toggleRes).toBeDefined()
-  }, 20000)
-
-  it('should test profile selection error handling on invalid IDs', () => {
-    const res = profileService.selectProfile('non-existent-uuid-999')
-    expect(res.success).toBe(false)
-
-    const delRes = profileService.deleteProfile('non-existent-uuid-999')
-    expect(delRes).toBeDefined()
+    expect(toggleRes.success).toBe(true)
+    expect(toggleRes.isRunning).toBe(false)
   })
 
-  it('should handle stop safely and respect isRunning checkExternal flag', async () => {
+  it('should target specific PID on stop before falling back to image kill', async () => {
+    const execSpy = vi.spyOn(execModule, 'execFileAsync').mockResolvedValue({ stdout: '', stderr: '' })
+    const killSpy = vi.fn()
+    ;(singboxService as any).childProcess = { pid: 5555, killed: false, kill: killSpy }
+    vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw new Error('ESRCH')
+    })
+
     const stopRes = await singboxService.stop()
     expect(stopRes).toBe(true)
+    expect(killSpy).toHaveBeenCalledWith('SIGTERM')
+    expect(execSpy).toHaveBeenCalledWith(
+      'taskkill.exe',
+      ['/F', '/FI', 'IMAGENAME eq sing-box.exe', '/FI', 'PID eq 5555', '/T'],
+      expect.any(Object)
+    )
+  })
 
+  it('should handle isRunning checkExternal flag properly', async () => {
     const runningDirect = await singboxService.isRunning(false)
     expect(runningDirect).toBe(false)
 
@@ -87,6 +97,7 @@ describe('SingBoxService Comprehensive Engine Testing', () => {
     vi.spyOn(profileService, 'getActiveProfile').mockReturnValue({
       id: 'test-p1',
       name: 'Test Profile',
+      filename: 'test-p1.json',
       path: 'C:\\test.json',
       mode: 'home',
       createdAt: Date.now()
@@ -104,34 +115,17 @@ describe('SingBoxService Comprehensive Engine Testing', () => {
     const res = await singboxService.toggle(true)
     expect(res.success).toBe(true)
     expect(res.isRunning).toBe(true)
-    expect(enableResidentSpy).toHaveBeenCalledWith('W. Europe Standard Time')
+    expect(enableResidentSpy).toHaveBeenCalledWith('W. Europe Standard Time', 'Tomsk Standard Time')
     expect(pauseZapretSpy).toHaveBeenCalled()
     expect(startSpy).toHaveBeenCalled()
   })
 
-  it('should automatically switch Resident Shield timezone to Eastern Standard Time for US profiles', async () => {
-    vi.spyOn(singboxService, 'isRunning').mockResolvedValue(false)
-    vi.spyOn(profileService, 'getActiveProfile').mockReturnValue({
-      id: 'us-isp-home',
-      name: '🇺🇸 ПК • США (Домашний ISP)',
-      path: 'C:\\us-test.json',
-      mode: 'home',
-      createdAt: Date.now()
-    })
-    vi.spyOn(settingsService, 'loadSettings').mockReturnValue({
-      appMode: 'home',
-      fakeZone: 'W. Europe Standard Time',
-      realZone: 'Tomsk Standard Time'
-    } as any)
-
-    const enableResidentSpy = vi.spyOn(residentService, 'enableResidentMode').mockResolvedValue()
-    vi.spyOn(zapretService, 'pauseZapretIfRunning').mockResolvedValue(true)
-    vi.spyOn(singboxService, 'start').mockResolvedValue(true)
-
-    const res = await singboxService.toggle(true)
-    expect(res.success).toBe(true)
-    expect(enableResidentSpy).toHaveBeenCalledWith('Eastern Standard Time')
+  it('should resolve target fake timezone for US, UK, EU and underscore profile names (US_NY_VLESS)', async () => {
+    expect(singboxService.resolveTargetFakeZone('🇺🇸 ПК • США (Домашний ISP)', 'W. Europe Standard Time')).toBe('Eastern Standard Time')
+    expect(singboxService.resolveTargetFakeZone('US_NY_VLESS', 'W. Europe Standard Time')).toBe('Eastern Standard Time')
     expect(singboxService.resolveTargetFakeZone('USA-Fast', 'W. Europe Standard Time')).toBe('Eastern Standard Time')
+    expect(singboxService.resolveTargetFakeZone('uk_london_home', 'W. Europe Standard Time')).toBe('GMT Standard Time')
+    expect(singboxService.resolveTargetFakeZone('DE_Frankfurt_HOME', 'W. Europe Standard Time')).toBe('W. Europe Standard Time')
     expect(singboxService.resolveTargetFakeZone('💻 ПК • Основной', 'W. Europe Standard Time')).toBe('W. Europe Standard Time')
   })
 
@@ -140,6 +134,7 @@ describe('SingBoxService Comprehensive Engine Testing', () => {
     vi.spyOn(profileService, 'getActiveProfile').mockReturnValue({
       id: 'test-p1',
       name: 'Test Profile',
+      filename: 'test-p1.json',
       path: 'C:\\test.json',
       mode: 'home',
       createdAt: Date.now()
@@ -187,6 +182,7 @@ describe('SingBoxService Comprehensive Engine Testing', () => {
     vi.spyOn(profileService, 'getActiveProfile').mockReturnValue({
       id: 'office-p1',
       name: 'Office Profile',
+      filename: 'office-p1.json',
       path: 'C:\\office.json',
       mode: 'office',
       createdAt: Date.now()

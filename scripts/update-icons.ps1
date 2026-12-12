@@ -1,6 +1,6 @@
 Add-Type -AssemblyName System.Drawing
 
-$icoPath = Join-Path $PSScriptRoot "..\ExiliumSwitchIcon.ico"
+$icoPath = Join-Path $PSScriptRoot "..\assets\icons\ExiliumSwitchIcon.ico"
 $buildDir = Join-Path $PSScriptRoot "..\build"
 $publicDir = Join-Path $PSScriptRoot "..\public"
 $srcAssetsDir = Join-Path $PSScriptRoot "..\src\assets"
@@ -18,10 +18,8 @@ $bitmap = $icon.ToBitmap()
 
 $pngTargets = @(
     (Join-Path $buildDir "icon.png"),
-    (Join-Path $publicDir "ExiliumAppIcon.png"),
     (Join-Path $publicDir "ExiliumIcon.png"),
-    (Join-Path $srcAssetsDir "ExiliumAppIcon.png"),
-    (Join-Path $srcAssetsDir "ExiliumIcon.png")
+    (Join-Path $srcAssetsDir "ExiliumAppIcon.png")
 )
 
 foreach ($target in $pngTargets) {

@@ -11,9 +11,8 @@ netsh int tcp set global autotuninglevel=normal
 # 2. Enable Receive Side Scaling (RSS) - Distribute network packet processing across CPU cores
 netsh int tcp set global rss=enabled
 
-# 3. Enable Fast Open (TCP Fast Open)
-netsh int tcp set global fastopen=enabled
-netsh int tcp set global fastopenfallback=enabled
+# 3. Keep TCP Fast Open disabled (prevents RU ISP/CGNAT SYN+data drops, aligned with sing-box tcp_fast_open=false)
+netsh int tcp set global fastopen=disabled
 
 # 4. Disable TCP Timestamps (Reduces 12-byte header overhead per packet)
 netsh int tcp set global timestamps=disabled

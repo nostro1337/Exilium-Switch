@@ -4,127 +4,129 @@
 
 @layer base {
   :root {
-    --bg-main: #09090b;
-    --bg-card: #121215;
-    --bg-card-hover: #18181c;
-    --border-subtle: rgba(255, 255, 255, 0.08);
-    --border-hover: rgba(255, 255, 255, 0.18);
-    --text-pure: #ffffff;
-    --text-dim: #d4d4d8;
-    --text-muted: #71717a;
+    color-scheme: dark;
   }
 
   * {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
     box-sizing: border-box;
   }
 
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: transparent;
+  }
+
   body {
-    font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", Roboto, sans-serif;
-    color: var(--text-pure);
-    background-color: var(--bg-main);
+    font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    color: #fafafa;
     user-select: none;
     -webkit-user-select: none;
-    overflow: hidden;
   }
 }
 
-/* Sharp SVG & Vector rendering */
-svg {
-  shape-rendering: auto;
-  vector-effect: non-scaling-stroke;
-  flex-shrink: 0;
+/* Windows 11 Mica vs Windows 10 Fallback Canvas */
+.app-canvas[data-material='mica'] {
+  background: linear-gradient(
+    180deg,
+    rgba(12, 12, 15, 0.52) 0%,
+    rgba(9, 9, 11, 0.66) 55%,
+    rgba(7, 7, 9, 0.78) 100%
+  );
 }
 
-/* Crisp Image Rendering */
-img {
-  image-rendering: -webkit-optimize-contrast;
-  image-rendering: crisp-edges;
+.app-canvas[data-material='fallback'] {
+  background:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(255, 255, 255, 0.065) 0%, transparent 70%),
+    linear-gradient(180deg, #0d0d10 0%, #09090b 55%, #070709 100%);
 }
 
-/* Custom Windows 11 Crisp Scrollbar */
-::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+/* Fluent Glass Surfaces */
+.glass-card {
+  background: rgba(255, 255, 255, 0.042);
+  backdrop-filter: blur(20px) saturate(115%);
+  -webkit-backdrop-filter: blur(20px) saturate(115%);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.34);
 }
-::-webkit-scrollbar-track {
-  background: transparent;
+
+.glass-card-interactive {
+  transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
 }
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 3px;
+
+.glass-card-interactive:hover {
+  background: rgba(255, 255, 255, 0.068);
+  border-color: rgba(255, 255, 255, 0.145);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.44);
 }
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.32);
+
+.glass-elevated {
+  background: rgba(18, 18, 22, 0.88);
+  backdrop-filter: blur(28px) saturate(120%);
+  -webkit-backdrop-filter: blur(28px) saturate(120%);
+  border: 1px solid rgba(255, 255, 255, 0.125);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 18px 48px rgba(0, 0, 0, 0.65);
+}
+
+/* Soft Sticky Frosted Header & Vertical Scroll Fade */
+.sticky-glass-header {
+  background: linear-gradient(180deg, rgba(11, 11, 14, 0.72) 0%, rgba(11, 11, 14, 0.48) 100%);
+  backdrop-filter: blur(20px) saturate(125%);
+  -webkit-backdrop-filter: blur(20px) saturate(125%);
+}
+
+.scroll-fade-y {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0px, #000 14px, #000 calc(100% - 14px), transparent 100%);
+}
+
+.scroll-fade-bottom {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0px, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0px, #000 calc(100% - 14px), transparent 100%);
 }
 
 /* Titlebar Electron Drag Region */
 .app-drag-region {
   -webkit-app-region: drag;
 }
+
 .app-no-drag {
   -webkit-app-region: no-drag;
 }
 
-/* Crisp Monochromatic Card */
-.mono-card {
-  background-color: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
-  transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+/* Tabular numbers for live metrics & timers */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-.mono-card:hover {
-  background-color: var(--bg-card-hover);
-  border-color: var(--border-hover);
+/* Refined Monochrome Thin Scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
 }
 
-/* Crisp White Text and Icon Glows (Preserves sharp vector glyphs) */
-.glow-white {
-  text-shadow: 0 0 10px rgba(255, 255, 255, 0.65), 0 0 2px rgba(255, 255, 255, 0.9);
-}
-.glow-white-subtle {
-  text-shadow: 0 0 8px rgba(255, 255, 255, 0.4);
-}
-.icon-glow-white {
-  filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.55));
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
-/* Nostro Shimmering Platinum Gradient Animation */
-@keyframes shimmerGradient {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 999px;
 }
 
-.nostro-shimmer {
-  background: linear-gradient(
-    90deg,
-    #71717a 0%,
-    #a1a1aa 20%,
-    #ffffff 50%,
-    #d4d4d8 70%,
-    #71717a 100%
-  );
-  background-size: 200% auto;
-  color: transparent;
-  -webkit-background-clip: text;
-  background-clip: text;
-  animation: shimmerGradient 5s ease-in-out infinite;
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
-/* GPU-Accelerated 60+ FPS Fluid Rendering Layers */
-.gpu-layer {
-  transform: translateZ(0);
-  backface-visibility: hidden;
-  perspective: 1000px;
-  will-change: transform, opacity;
-}
-
-button, a {
+button,
+a {
   -webkit-tap-highlight-color: transparent;
 }
-

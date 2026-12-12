@@ -43,7 +43,12 @@ describe('NotificationService Deep Testing', () => {
   beforeEach(() => {
     notificationService = NotificationService.getInstance()
     notificationService.setMainWindowResolver(() => ({
-      showAndFocus: mockFocus
+      isDestroyed: vi.fn(() => false),
+      isMinimized: vi.fn(() => false),
+      isVisible: vi.fn(() => true),
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: mockFocus
     } as any))
   })
 

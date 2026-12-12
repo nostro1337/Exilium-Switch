@@ -4,31 +4,41 @@ import type { VpnStatus, AppMode } from '../../shared/types'
 export function useVpnStatus() {
   const [status, setStatus] = useState<VpnStatus>({
     isRunning: false,
-    currentZone: 'Russian Standard Time',
+    currentZone: 'Tomsk Standard Time',
     lfsvcStatus: 'Stopped',
     uptimeSeconds: 0,
     activeProfileName: 'Основной профиль',
     appMode: 'home'
   })
+  const [isToggling, setIsToggling] = useState(false)
+  const [isSwitchingMode, setIsSwitchingMode] = useState(false)
 
-  // Initial fetch and subscription
-  useEffect(() => {
-    window.electronAPI?.getStatus().then((s) => {
-      if (s) setStatus(s)
-    })
-
-    const unsubscribe = window.electronAPI?.onStatusChange((updated) => {
-      setStatus(updated)
-    })
-
-    return () => {
-      if (unsubscribe) unsubscribe()
+  const refreshStatus = useCallback(async () => {
+    try {
+      const fresh = await window.electronAPI?.getStatus()
+      if (fresh) setStatus(fresh)
+      return fresh
+    } catch {
+      return undefined
     }
   }, [])
 
+  // Initial fetch and push subscription
+  useEffect(() => {
+    void refreshStatus()
+
+    const unsubscribe = window.electronAPI?.onStatusChange?.((updated) => {
+      if (updated) setStatus(updated)
+    })
+
+    return () => {
+      unsubscribe?.()
+    }
+  }, [refreshStatus])
+
   // 1-second client-side uptime ticker when connected and window is visible
   useEffect(() => {
-    let interval: NodeJS.Timeout | null = null
+    let interval: ReturnType<typeof setInterval> | null = null
 
     const updateUptime = () => {
       if (status.isRunning && status.startTime) {
@@ -64,11 +74,9 @@ export function useVpnStatus() {
       if (!document.hidden) {
         updateUptime()
         startTicker()
-      } else {
-        if (interval) {
-          clearInterval(interval)
-          interval = null
-        }
+      } else if (interval) {
+        clearInterval(interval)
+        interval = null
       }
     }
 
@@ -85,29 +93,57 @@ export function useVpnStatus() {
   }, [status.isRunning, status.startTime])
 
   const toggleVpn = useCallback(async () => {
-    const res = await window.electronAPI?.toggleVpn()
-    if (res) {
-      setStatus((prev) => ({
-        ...prev,
-        isRunning: res.isRunning,
-        uptimeSeconds: res.isRunning ? prev.uptimeSeconds : 0
-      }))
+    if (isToggling || isSwitchingMode) return undefined
+    setIsToggling(true)
+    try {
+      const res = await window.electronAPI?.toggleVpn()
+      if (res) {
+        setStatus((prev) => ({
+          ...prev,
+          isRunning: res.isRunning,
+          uptimeSeconds: res.isRunning ? prev.uptimeSeconds : 0
+        }))
+        await refreshStatus()
+      }
+      return res
+    } catch (err: unknown) {
+      return {
+        success: false,
+        isRunning: status.isRunning,
+        error: err instanceof Error ? err.message : String(err)
+      }
+    } finally {
+      setIsToggling(false)
     }
-    return res
-  }, [])
+  }, [isToggling, isSwitchingMode, refreshStatus, status.isRunning])
 
-  const setMode = useCallback(async (mode: AppMode) => {
-    const res = await window.electronAPI?.setAppMode(mode)
-    if (res?.success) {
-      const updated = await window.electronAPI?.getStatus()
-      if (updated) setStatus(updated)
-    }
-    return res
-  }, [])
+  const setMode = useCallback(
+    async (mode: AppMode) => {
+      if (isToggling || isSwitchingMode) return undefined
+      setIsSwitchingMode(true)
+      try {
+        const res = await window.electronAPI?.setAppMode(mode)
+        await refreshStatus()
+        return res
+      } catch (err: unknown) {
+        return {
+          success: false,
+          mode,
+          error: err instanceof Error ? err.message : String(err)
+        }
+      } finally {
+        setIsSwitchingMode(false)
+      }
+    },
+    [isToggling, isSwitchingMode, refreshStatus]
+  )
 
   return {
     status,
+    isToggling,
+    isSwitchingMode,
     toggleVpn,
-    setMode
+    setMode,
+    refreshStatus
   }
 }

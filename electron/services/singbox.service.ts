@@ -11,17 +11,25 @@ import { ResidentShieldService } from './resident-shield.service'
 import { ZapretService } from './zapret.service'
 import { NotificationService } from './notification.service'
 import { NetworkService } from './network.service'
+import { updateResidentState } from './resident-state'
 import { StateMachine } from '../core/state-machine'
-import { US_EAST_TIMEZONE } from '../core/constants'
+import { AMSTERDAM_TIMEZONE } from '../../shared/constants'
+import { formatTimezoneShort, getExpectedZoneForProfile } from '../../shared/timezones'
+import { formatProfileCompactName } from '../../shared/profile-display'
 import type { VpnStatus } from '../../shared/types'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
+type StateChangeListener = (isRunning: boolean) => void
+
 export class SingBoxService {
   private static instance: SingBoxService
   private childProcess: ChildProcess | null = null
   private startTime: number | null = null
+  private isStopping = false
+  private stoppingChildren: WeakSet<ChildProcess> = new WeakSet()
+  private stateListeners: Set<StateChangeListener> = new Set()
 
   private constructor() {}
 
@@ -30,6 +38,21 @@ export class SingBoxService {
       SingBoxService.instance = new SingBoxService()
     }
     return SingBoxService.instance
+  }
+
+  public onStateChange(listener: StateChangeListener): () => void {
+    this.stateListeners.add(listener)
+    return () => this.stateListeners.delete(listener)
+  }
+
+  private emitStateChange(isRunning: boolean): void {
+    for (const listener of this.stateListeners) {
+      try {
+        listener(isRunning)
+      } catch (err) {
+        console.error('SingBoxService state listener error:', err)
+      }
+    }
   }
 
   public getBinaryPath(): { exePath: string; dir: string } | null {
@@ -56,12 +79,11 @@ export class SingBoxService {
   }
 
   /**
-   * Ultra-fast PID-based process check (0.01ms, 0% CPU) with optional external check
+   * Ultra-fast PID-based process check (0.01ms, 0% CPU) with optional external tasklist check
    */
   public async isRunning(checkExternal = false): Promise<boolean> {
     if (this.childProcess && this.childProcess.pid) {
       try {
-        // Signal 0 tests for process existence in OS without killing it
         process.kill(this.childProcess.pid, 0)
         return true
       } catch {
@@ -75,7 +97,7 @@ export class SingBoxService {
           '/FI', 'IMAGENAME eq sing-box.exe',
           '/FO', 'CSV',
           '/NH'
-        ])
+        ], { timeout: 5000 })
         return stdout.toLowerCase().includes('sing-box.exe')
       } catch {
         return false
@@ -83,6 +105,44 @@ export class SingBoxService {
     }
 
     return false
+  }
+
+  private handleUnexpectedExit(code: number | null, signal: NodeJS.Signals | null): void {
+    const logService = LogService.getInstance()
+    logService.addLog('Соединение VPN неожиданно оборвалось. Восстанавливаем обычные настройки сети...', 'error')
+    logService.writeTechnicalLog(`sing-box unexpected exit (code=${code ?? 'null'}, signal=${signal ?? 'none'})`, 'error', 'error')
+    NotificationService.getInstance().showNotification(
+      'Соединение прервано',
+      'Туннель неожиданно остановился. Настройки сети и часовой пояс возвращены в исходное состояние.',
+      true
+    )
+
+    void (async () => {
+      const runRollback = async () => {
+        try {
+          const settings = SettingsService.getInstance().loadSettings()
+          const residentService = ResidentShieldService.getInstance()
+          if (settings.appMode !== 'office' || residentService.isResidentActive()) {
+            await residentService.disableResidentMode(settings.realZone)
+          }
+          await ZapretService.getInstance().resumeZapretIfPaused()
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err)
+          logService.addLog(`Не удалось полностью откатить сетевые настройки: ${msg}`, 'warn')
+        } finally {
+          StateMachine.getInstance().setState('error')
+          this.emitStateChange(false)
+        }
+      }
+
+      try {
+        await StateMachine.getInstance().withLock(runRollback)
+      } catch {
+        // Lock held by an active user transition — still ensure state/UI reflect stopped status
+        StateMachine.getInstance().setState('error')
+        this.emitStateChange(false)
+      }
+    })()
   }
 
   public async start(): Promise<boolean> {
@@ -95,22 +155,26 @@ export class SingBoxService {
       return false
     }
 
+    // Explicitly migrate profile config before launch (never inside read-only getProfiles)
+    profileService.migrateProfileFile(activeProfile.path)
+
     const binary = this.getBinaryPath()
     if (!binary) {
       logService.addLog('sing-box.exe не найден!', 'error')
       return false
     }
 
-    // Stop existing instance if any
     const alreadyRunning = await this.isRunning(true)
     if (alreadyRunning) {
       await this.stop()
-      await new Promise(r => setTimeout(r, 200))
+      await new Promise(r => setTimeout(r, 150))
     }
+
+    this.isStopping = false
 
     return new Promise((resolve) => {
       try {
-        logService.addLog(`Запуск ядра sing-box [${activeProfile.name}]...`, 'info')
+        logService.writeTechnicalLog(`Spawning sing-box core [${activeProfile.name}] (${activeProfile.path})`, 'info', 'system')
 
         const child = spawn(binary.exePath, ['run', '-c', activeProfile.path], {
           cwd: binary.dir,
@@ -118,74 +182,115 @@ export class SingBoxService {
           stdio: ['ignore', 'pipe', 'pipe']
         })
 
-        child.stdout?.on('data', (data: Buffer) => {
-          data.toString().split('\n').forEach(line => {
+        // Line-buffered stdout / stderr parsing so chunks split mid-line are never corrupted
+        let stdoutBuf = ''
+        let stderrBuf = ''
+
+        const flushLines = (buf: string, isFinal = false): string => {
+          const parts = buf.split(/\r?\n/)
+          const remainder = isFinal ? '' : (parts.pop() ?? '')
+          for (const line of parts) {
             if (line.trim()) logService.parseSingBoxLine(line)
-          })
+          }
+          return remainder
+        }
+
+        child.stdout?.on('data', (data: Buffer) => {
+          stdoutBuf = flushLines(stdoutBuf + data.toString('utf8'))
         })
 
         child.stderr?.on('data', (data: Buffer) => {
-          data.toString().split('\n').forEach(line => {
-            if (line.trim()) logService.parseSingBoxLine(line)
-          })
+          stderrBuf = flushLines(stderrBuf + data.toString('utf8'))
         })
+
+        let settled = false
+        let exitedEarly = false
 
         child.on('error', (err) => {
-          logService.addLog(`Ошибка процесса sing-box: ${err.message}`, 'error')
-          NotificationService.getInstance().showNotification('Exilium Switch', `Ошибка запуска sing-box: ${err.message}`, true)
-          this.childProcess = null
-          resolve(false)
-        })
-
-        child.on('exit', (code) => {
-          if (code !== null && code !== 0) {
-            logService.addLog(`Процесс sing-box завершился с кодом ${code}`, 'error')
-            NotificationService.getInstance().showNotification('Exilium Switch', 'Процесс ядра sing-box был неожиданно прерван.', true)
+          exitedEarly = true
+          logService.addLog(`Не удалось запустить ядро VPN: ${err.message}`, 'error')
+          NotificationService.getInstance().showNotification('Ошибка подключения', `Не удалось запустить ядро VPN: ${err.message}`, true)
+          if (this.childProcess === child) {
+            this.childProcess = null
+            this.startTime = null
           }
-          this.childProcess = null
-          this.startTime = null
+          updateResidentState({ singboxPid: undefined })
+          if (!settled) {
+            settled = true
+            resolve(false)
+          }
         })
 
-        child.unref()
+        child.on('exit', (code, signal) => {
+          flushLines(stdoutBuf, true)
+          flushLines(stderrBuf, true)
+          stdoutBuf = ''
+          stderrBuf = ''
+
+          const wasRunningActive = this.startTime !== null
+          exitedEarly = true
+
+          if (this.childProcess === child) {
+            this.childProcess = null
+            this.startTime = null
+          }
+          updateResidentState({ singboxPid: undefined })
+          NetworkService.getInstance().notifyTunnelStopped()
+
+          const wasIntentionallyStopped = this.isStopping || this.stoppingChildren.has(child)
+          if (!wasIntentionallyStopped && wasRunningActive) {
+            this.handleUnexpectedExit(code, signal)
+          } else if (!wasIntentionallyStopped && code !== null && code !== 0) {
+            logService.writeTechnicalLog(`sing-box exited during startup with code ${code}`, 'error', 'error')
+          }
+
+          if (!settled) {
+            settled = true
+            resolve(false)
+          }
+        })
+
+        // Do NOT call child.unref(): child must stay tied to Electron parent lifecycle to avoid zombie processes
         this.childProcess = child
 
-        // Reactive PID readiness polling (~25ms interval, checks if process remains stable)
-        let resolved = false
-        const maxChecks = 5 // ~125ms check window (vs 1200ms legacy timeout)
-        let checkCount = 0
+        // Readiness stability polling: 10 checks * 50ms = 500ms window (exits immediately if child crashes)
+        const maxChecks = 10
+        const checkIntervalMs = 50
 
         const pollReadiness = async () => {
-          while (checkCount < maxChecks && !resolved) {
-            await new Promise(r => setTimeout(r, 25))
-            checkCount++
-            if (!this.childProcess || !child.pid) break
-
+          for (let i = 0; i < maxChecks && !settled && !exitedEarly; i++) {
+            await new Promise(r => setTimeout(r, checkIntervalMs))
+            if (settled || exitedEarly || !this.childProcess || !child.pid) break
             try {
               process.kill(child.pid, 0)
             } catch {
+              exitedEarly = true
               break
             }
           }
 
-          if (!resolved) {
-            resolved = true
-            const alive = await this.isRunning()
-            if (alive) {
+          if (!settled) {
+            settled = true
+            const alive = !exitedEarly && await this.isRunning()
+            if (alive && child.pid) {
               this.startTime = Date.now()
+              updateResidentState({ singboxPid: child.pid })
               NetworkService.getInstance().notifyTunnelStarted()
-              logService.addLog(`sing-box активен (PID: ${child.pid}, Профиль: "${activeProfile.name}").`, 'success')
+              logService.writeTechnicalLog(`sing-box active (PID: ${child.pid}, profile: "${activeProfile.name}")`, 'success', 'system')
               await NetworkService.getInstance().flushDns()
+              this.emitStateChange(true)
               resolve(true)
             } else {
-              logService.addLog('sing-box завершился сразу после старта. Проверьте JSON-конфиг.', 'error')
+              logService.addLog('Ядро VPN остановилось сразу после запуска. Проверьте выбранный профиль или запустите «Диагностику устройства».', 'error')
               this.childProcess = null
               this.startTime = null
+              updateResidentState({ singboxPid: undefined })
               resolve(false)
             }
           }
         }
 
-        pollReadiness()
+        void pollReadiness()
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
         logService.addLog(`Исключение при старте sing-box: ${msg}`, 'error')
@@ -196,66 +301,88 @@ export class SingBoxService {
 
   public async stop(): Promise<boolean> {
     const logService = LogService.getInstance()
-    logService.addLog('Остановка процесса sing-box...', 'info')
-
-    const pid = this.childProcess?.pid
-
-    if (this.childProcess && !this.childProcess.killed) {
-      try {
-        this.childProcess.kill('SIGTERM')
-      } catch {}
-    }
+    logService.writeTechnicalLog('Stopping sing-box process...', 'info', 'system')
+    this.isStopping = true
 
     try {
-      await execFileAsync('taskkill.exe', ['/F', '/IM', 'sing-box.exe', '/T'])
-    } catch {}
+      const childToStop = this.childProcess
+      const pid = childToStop?.pid
 
-    // Reactive termination polling (~15ms interval, early resolution)
-    let isDead = false
-    if (pid) {
-      for (let i = 0; i < 15; i++) {
-        try {
-          process.kill(pid, 0)
-          await new Promise(r => setTimeout(r, 15))
-        } catch {
-          isDead = true
-          break
+      if (childToStop) {
+        this.stoppingChildren.add(childToStop)
+        if (!childToStop.killed) {
+          try {
+            childToStop.kill('SIGTERM')
+          } catch {}
         }
       }
-    } else {
-      isDead = true
+
+      // 1. Target specific PID + IMAGENAME first before resorting to global image kill
+      if (pid) {
+        try {
+          await execFileAsync(
+            'taskkill.exe',
+            ['/F', '/FI', 'IMAGENAME eq sing-box.exe', '/FI', `PID eq ${pid}`, '/T'],
+            { timeout: 5000 }
+          )
+        } catch {}
+      }
+
+      // Reactive termination polling (~20ms interval, early exit)
+      let isDead = false
+      if (pid) {
+        for (let i = 0; i < 15; i++) {
+          try {
+            process.kill(pid, 0)
+            await new Promise(r => setTimeout(r, 20))
+          } catch {
+            isDead = true
+            break
+          }
+        }
+      } else {
+        isDead = true
+      }
+
+      // 2. Fallback: kill any orphaned sing-box.exe if PID wasn't tracked or survived
+      if (!pid || !isDead) {
+        try {
+          await execFileAsync('taskkill.exe', ['/F', '/IM', 'sing-box.exe', '/T'], { timeout: 5000 })
+          isDead = true
+        } catch {}
+      }
+
+      this.childProcess = null
+      this.startTime = null
+      updateResidentState({ singboxPid: undefined })
+      NetworkService.getInstance().notifyTunnelStopped()
+
+      if (!isDead) {
+        try {
+          await execFileAsync('powershell.exe', [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            'Stop-Process -Name sing-box -Force -ErrorAction SilentlyContinue'
+          ], { timeout: 5000 })
+        } catch {}
+      }
+
+      await NetworkService.getInstance().flushDns()
+      logService.writeTechnicalLog('sing-box process stopped cleanly.', 'info', 'system')
+      this.emitStateChange(false)
+      return true
+    } finally {
+      this.isStopping = false
     }
-
-    this.childProcess = null
-    this.startTime = null
-    NetworkService.getInstance().notifyTunnelStopped()
-
-    if (!isDead) {
-      try {
-        await execFileAsync('powershell.exe', [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Stop-Process -Name sing-box -Force -ErrorAction SilentlyContinue'
-        ])
-      } catch {}
-    }
-
-    await NetworkService.getInstance().flushDns()
-    logService.addLog('Процесс sing-box успешно остановлен.', 'info')
-    return true
   }
 
+  /**
+   * Resolve target Windows TimeZone ID from profile name (supports underscores, hyphens, emoji, RU/EN names).
+   * Falls back to user's configured defaultFakeZone for NL/EU/custom profiles.
+   */
   public resolveTargetFakeZone(profileName: string, defaultFakeZone: string): string {
-    const normalized = (profileName || '').toLowerCase()
-    if (
-      normalized.includes('🇺🇸') ||
-      normalized.includes('сша') ||
-      /\b(usa|us)\b/i.test(normalized)
-    ) {
-      return US_EAST_TIMEZONE
-    }
-    return defaultFakeZone
+    return getExpectedZoneForProfile(profileName, defaultFakeZone || AMSTERDAM_TIMEZONE)
   }
 
   public async toggle(enable?: boolean): Promise<{ success: boolean; isRunning: boolean; error?: string }> {
@@ -283,68 +410,70 @@ export class SingBoxService {
         const activeProfile = profileService.getActiveProfile()
         if (!activeProfile) {
           stateMachine.setState('error')
-          logService.addLog('Отсутствует профиль конфигурации! Добавьте .json конфиг перед запуском.', 'error')
-          notifService.showNotification('Exilium Switch', 'Пожалуйста, добавьте .json конфигурацию перед запуском.')
+          logService.addLog('Профиль не выбран — добавьте профиль во вкладке «Профили» перед подключением.', 'error')
+          notifService.showNotification('Нет профиля подключения', 'Добавьте профиль во вкладке «Профили», чтобы включить VPN.')
           return { success: false, isRunning: false, error: 'Сначала добавьте .json конфиг' }
         }
 
+        const profileDisplayName = formatProfileCompactName(activeProfile.name)
         const targetFakeZone = this.resolveTargetFakeZone(activeProfile.name, settings.fakeZone)
-        const isUsProfile = targetFakeZone === US_EAST_TIMEZONE
-        const regionLabel = isUsProfile ? 'USA / Eastern Time' : 'Amsterdam / NL'
+        const zoneCity = formatTimezoneShort(targetFakeZone)
 
-        logService.addLog(`━━━ АКТИВАЦИЯ ТУННЕЛЯ [${isOffice ? 'РЕЖИМ ОФИС' : `RESIDENT SHIELD (${regionLabel})`}] ━━━`, 'info')
+        logService.addLog(
+          `Подключение: «${profileDisplayName}» · режим «${isOffice ? 'Офис' : 'Дом'}»...`,
+          'info',
+          'system'
+        )
 
         if (!isOffice) {
-          await residentService.enableResidentMode(targetFakeZone)
+          await residentService.enableResidentMode(targetFakeZone, settings.realZone)
         } else {
-          logService.addLog(`Запуск ядра sing-box в режиме «Офис» [${activeProfile.name}] (сетевые адаптеры ОС не изменяются)...`, 'info')
+          logService.addLog('Режим «Офис»: корпоративная сеть и локальные адреса работают напрямую.', 'info', 'security')
         }
 
-        // Suspend zapret (winws) before tunnel start to ensure zero packet corruption for YouTube/Discord
         await ZapretService.getInstance().pauseZapretIfRunning()
 
         const started = await this.start()
         if (started) {
           stateMachine.setState('connected')
           if (isOffice) {
-            logService.addLog('✓ OFFICE TUNNEL АКТИВЕН (Корпоративный сплит-туннель активен)', 'success')
+            logService.addLog(`VPN подключён · «${profileDisplayName}» (режим «Офис»).`, 'success', 'system')
             notifService.showNotification(
-              'Exilium Switch — Режим Офис',
-              `Офисный сплит-туннель включен [${activeProfile.name}]. Домен и локальная сеть защищены.`
+              'VPN подключён · Режим «Офис»',
+              `Профиль «${profileDisplayName}». Рабочая и локальная сеть доступны напрямую.`
             )
           } else {
-            logService.addLog(`✓ RESIDENT SHIELD АКТИВЕН (${regionLabel} Resident Masking Active)`, 'success')
+            logService.addLog(`VPN подключён · «${profileDisplayName}» · Защита активна (${zoneCity}).`, 'success', 'security')
             notifService.showNotification(
-              'Exilium Switch — Защита активна',
-              `Resident Shield включен [${activeProfile.name}]. Часовой пояс (${targetFakeZone}), DNS и геолокация защищены.`
+              'VPN подключён · Защита активна',
+              `Профиль «${profileDisplayName}». Часовой пояс (${zoneCity}), геолокация и DNS скрыты.`
             )
           }
           return { success: true, isRunning: true }
         } else {
           stateMachine.setState('error')
-          logService.addLog('✗ Ошибка старта sing-box — откат...', 'error')
+          logService.addLog('Не удалось установить соединение — выполняем откат настроек.', 'error')
           if (!isOffice) {
             await residentService.disableResidentMode(settings.realZone)
           }
           await ZapretService.getInstance().resumeZapretIfPaused()
-          notifService.showNotification('Exilium Switch — Ошибка старта', 'Не удалось запустить sing-box.', true)
+          notifService.showNotification('Не удалось подключиться', 'Проверьте выбранный профиль или запустите «Диагностику устройства».', true)
           return { success: false, isRunning: false, error: 'sing-box start failed' }
         }
       } else {
         stateMachine.setState('disconnecting')
-        logService.addLog(`━━━ ДЕАКТИВАЦИЯ [${isOffice ? 'РЕЖИМ ОФИС' : 'RESIDENT SHIELD'}] ━━━`, 'info')
+        logService.addLog('Отключение VPN...', 'info', 'system')
         await this.stop()
 
-        if (!isOffice) {
+        if (!isOffice || residentService.isResidentActive()) {
           await residentService.disableResidentMode(settings.realZone)
         }
 
-        // Resume zapret automatically if it was active before VPN
         await ZapretService.getInstance().resumeZapretIfPaused()
 
         stateMachine.setState('disconnected')
-        logService.addLog('✓ Туннель успешно отключен.', 'info')
-        notifService.showNotification('Exilium Switch', 'Туннель отключен. Защита деактивирована.')
+        logService.addLog('VPN отключён. Обычное соединение восстановлено.', 'info', 'system')
+        notifService.showNotification('VPN отключён', 'Обычное подключение и системные настройки восстановлены.')
         return { success: true, isRunning: false }
       }
     })
@@ -367,6 +496,7 @@ export class SingBoxService {
       lfsvcStatus,
       uptimeSeconds,
       startTime: this.startTime || undefined,
+      activeProfileId: activeProfile?.id,
       activeProfileName: activeProfile?.name,
       appMode: settings.appMode
     }

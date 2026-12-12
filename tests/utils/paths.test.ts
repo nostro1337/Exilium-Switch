@@ -33,7 +33,7 @@ describe('Path Utilities & Asset Discovery', () => {
   it('should ensure cached icon paths without errors', () => {
     const icons = ensureCachedIcons()
     expect(icons).toBeDefined()
-    expect(icons.icoPath).toContain('app_icon.ico')
-    expect(icons.pngPath).toContain('app_icon.png')
+    expect(icons.icoPath).toMatch(/app_icon(?:_[0-9a-f]{8})?\.ico$/)
+    expect(icons.pngPath).toMatch(/app_icon(?:_[0-9a-f]{8})?\.png$/)
   })
 })

@@ -1,4 +1,4 @@
-export type AppMode = 'home' | 'office' | 'gaming'
+export type AppMode = 'home' | 'office'
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'disconnecting' | 'error'
 
@@ -9,9 +9,12 @@ export interface VpnStatus {
   lfsvcStatus: string
   uptimeSeconds: number
   startTime?: number
+  activeProfileId?: string
   activeProfileName?: string
   appMode?: AppMode
 }
+
+export type ProfileProtocol = 'vless' | 'hysteria2' | 'custom'
 
 export interface ConfigProfile {
   id: string
@@ -22,4 +25,7 @@ export interface ConfigProfile {
   isDefault?: boolean
   isActive?: boolean
   mode?: AppMode
+  protocol?: ProfileProtocol
+  serverHost?: string
+  regionHint?: string
 }

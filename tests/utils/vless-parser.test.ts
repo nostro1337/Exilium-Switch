@@ -20,7 +20,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
   it('should parse valid VLESS Reality link correctly', () => {
     const { config, name } = convertVlessToSingBoxConfig(sampleVlessReality, 'home')
 
-    expect(name).toBe('NL-Amsterdam-Fast_HOME')
+    expect(name).toBe('NL-Amsterdam-Fast')
     expect(config).toBeDefined()
     expect(config.log).toEqual({ level: 'warn', timestamp: true })
 
@@ -76,7 +76,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
     const hy2Link = 'hysteria2://SecretPass123@89.124.94.246:443?sni=89.124.94.246&obfs=salamander&obfs-password=ObfsKey99&upmbps=100&downmbps=250#NL-Hysteria2'
     const { config, name } = convertVlessToSingBoxConfig(hy2Link, 'home')
 
-    expect(name).toBe('NL-Hysteria2_HOME')
+    expect(name).toBe('NL-Hysteria2')
     const outbounds = config.outbounds as Record<string, unknown>[]
     const proxyOut = outbounds[0]
     expect(proxyOut.type).toBe('hysteria2')
@@ -114,7 +114,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
   it('should generate Office Mode config with corporate DNS & split tunneling', () => {
     const { config, name } = convertVlessToSingBoxConfig(sampleVlessReality, 'office')
 
-    expect(name).toBe('NL-Amsterdam-Fast_OFFICE')
+    expect(name).toBe('NL-Amsterdam-Fast')
 
     const dns = config.dns as Record<string, unknown>
     expect(dns.final).toBe('dns-remote')
@@ -135,16 +135,88 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(corpRule?.outbound).toBe('direct')
   })
 
-  it('should generate Gaming Mode suffix in profile name', () => {
-    const { name } = convertVlessToSingBoxConfig(sampleVlessReality, 'gaming')
-    expect(name).toBe('NL-Amsterdam-Fast_GAME')
+  it('should support raw % characters in profile fragment without throwing URIError', () => {
+    const percentLink = 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=tcp&security=reality&pbk=7bF_79R5O5jZ6y9mX3q1_ABCDEF1234567890abcdef&sni=github.com&sid=a1b2#Speed_100%_Fast%20NL'
+    const { config, name } = convertVlessToSingBoxConfig(percentLink, 'home')
+    expect(name).toBe('Speed_100%_Fast NL')
+    const outbounds = config.outbounds as Record<string, unknown>[]
+    expect(outbounds[0].domain_strategy).toBeUndefined()
+    expect(outbounds[0].domain_resolver).toEqual({ server: 'dns-direct', strategy: 'ipv4_only' })
+  })
+
+  it('should support WS with Host header, gRPC, and HTTPUpgrade transports and pass sing-box check', () => {
+    const wsHostLink = 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@myvpn.domain.com:2096?type=ws&security=tls&path=%2Foffice-ws&host=cdn.domain.com&sni=myvpn.domain.com#Office-TLS-WS'
+    const { config: wsCfg, name: wsName } = convertVlessToSingBoxConfig(wsHostLink, 'office')
+    expect(wsName).toBe('Office-TLS-WS')
+    const wsOut = (wsCfg.outbounds as Record<string, unknown>[])[0]
+    expect(wsOut.transport).toEqual({
+      type: 'ws',
+      path: '/office-ws',
+      headers: { Host: 'cdn.domain.com' }
+    })
+
+    const grpcLink = 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@grpc.example.com:443?type=grpc&security=tls&serviceName=my-grpc-svc&sni=grpc.example.com#GRPC-Node'
+    const { config: grpcCfg } = convertVlessToSingBoxConfig(grpcLink, 'home')
+    const grpcOut = (grpcCfg.outbounds as Record<string, unknown>[])[0]
+    expect(grpcOut.transport).toEqual({ type: 'grpc', service_name: 'my-grpc-svc' })
+
+    const huLink = 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@hu.example.com:443?type=httpupgrade&security=tls&path=%2Fupgrade&host=edge.example.com&sni=hu.example.com#HU-Node'
+    const { config: huCfg } = convertVlessToSingBoxConfig(huLink, 'home')
+    const huOut = (huCfg.outbounds as Record<string, unknown>[])[0]
+    expect(huOut.transport).toEqual({ type: 'httpupgrade', path: '/upgrade', host: 'edge.example.com' })
+
+    // Validate all 3 configs (with domain-name servers and no deprecated domain_strategy) against real sing-box 1.14.4
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      for (const [label, cfg] of [['ws', wsCfg], ['grpc', grpcCfg], ['hu', huCfg]] as const) {
+        const tmpPath = path.join(os.tmpdir(), `singbox-${label}-${Date.now()}.json`)
+        try {
+          fs.writeFileSync(tmpPath, JSON.stringify(cfg, null, 2), 'utf-8')
+          expect(() => execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })).not.toThrow()
+        } finally {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+        }
+      }
+    }
+  })
+
+  it('should not contain duplicate googlevideo.com in STREAMING_AND_AI_DOMAINS', () => {
+    const count = STREAMING_AND_AI_DOMAINS.filter(d => d === 'googlevideo.com').length
+    expect(count).toBe(1)
+  })
+
+  it('should preserve custom third-party JSON configs without injecting dangling proxy-out or dns-remote tags', () => {
+    const customConfig: Record<string, unknown> = {
+      log: { level: 'warn' },
+      dns: {
+        servers: [{ tag: 'my-custom-dns', type: 'udp', server: '1.1.1.1', server_port: 53 }],
+        rules: [],
+        final: 'my-custom-dns'
+      },
+      outbounds: [
+        { type: 'vless', tag: 'my-custom-proxy', server: 'custom.example.com', server_port: 443, uuid: '11111111-1111-1111-1111-111111111111' },
+        { type: 'direct', tag: 'my-direct' }
+      ],
+      route: {
+        default_domain_resolver: 'my-custom-dns',
+        rules: [{ action: 'sniff' }],
+        final: 'my-custom-proxy'
+      }
+    }
+
+    migrateLegacyConfig(customConfig)
+    const dnsRules = (customConfig.dns as any).rules as Record<string, unknown>[]
+    const routeRules = (customConfig.route as any).rules as Record<string, unknown>[]
+    expect(dnsRules.some(r => r.server === 'dns-remote')).toBe(false)
+    expect(routeRules.some(r => r.outbound === 'proxy-out')).toBe(false)
+    expect((customConfig.route as any).default_domain_resolver).toBe('my-custom-dns')
   })
 
   it('should support TLS security mode with WebSocket transport', () => {
     const wsTlsLink = 'vless://uuid-1234@myvpn.domain.com:2096?type=ws&security=tls&path=%2Foffice-ws&sni=myvpn.domain.com#Office-TLS-WS'
     const { config, name } = convertVlessToSingBoxConfig(wsTlsLink, 'office')
 
-    expect(name).toBe('Office-TLS-WS_OFFICE')
+    expect(name).toBe('Office-TLS-WS')
     const outbounds = config.outbounds as Record<string, unknown>[]
     const proxyOut = outbounds[0]
 
@@ -641,25 +713,29 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(migrateLegacyConfig(legacyWsTls)).toBe(false)
   })
 
-  it('should align outdated or corrupted Reality public_key for 89.124.94.246', () => {
-    const corruptedKeyConfig: Record<string, unknown> = {
+  it('should preserve custom user Reality public_key on 89.124.94.246 while migrating retired short_id', () => {
+    const customKeyConfig: Record<string, unknown> = {
       outbounds: [
         {
           type: 'vless',
           server: '89.124.94.246',
           tls: {
+            server_name: 'vdsina.ru',
             reality: {
-              public_key: 'corrupted-old-key',
-              short_id: 'd2206270cdf067'
+              public_key: 'my-custom-rotated-key',
+              short_id: '91c892320e'
             }
           }
         }
       ]
     }
-    const changed = migrateLegacyConfig(corruptedKeyConfig)
+    const changed = migrateLegacyConfig(customKeyConfig)
     expect(changed).toBe(true)
-    const reality = (corruptedKeyConfig.outbounds as any[])[0].tls.reality
-    expect(reality.public_key).toBe('rtkFblJnh5rBZmpjlFaD7ju8TQHt8gl1LtK6pqwcEAw')
+    const tls = (customKeyConfig.outbounds as any[])[0].tls
+    expect(tls.server_name).toBe('github.com')
+    expect(tls.reality.short_id).toBe('d2206270cdf067')
+    // Must not clobber user's own rotated Reality public_key
+    expect(tls.reality.public_key).toBe('my-custom-rotated-key')
   })
 
   it('should detect when domain list has same length but different domains and update it', () => {
@@ -776,19 +852,40 @@ describe('VLESS Parser & Config Generator Engine', () => {
     }
   })
 
-  it('should verify live user profiles in APPDATA migrate cleanly and are idempotent', () => {
-    const appData = process.env.APPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Roaming') : '')
-    if (!appData) return
-    const homeProfilePath = path.join(appData, 'ExiliumSwitch', 'profiles', 'nl-reality-nostro-pc_home-mtd81aa9.json')
-    if (fs.existsSync(homeProfilePath)) {
-      const content = JSON.parse(fs.readFileSync(homeProfilePath, 'utf-8'))
-      migrateLegacyConfig(content)
-      expect(migrateLegacyConfig(content)).toBe(false)
-      expect(content.inbounds[0].stack).toBe('system')
-      expect(content.inbounds[0].address).toEqual(['172.19.0.1/30'])
-      expect(content.outbounds[0].tls.server_name).toBe('github.com')
-      expect(content.outbounds[0].tls.reality.short_id).toBe('d2206270cdf067')
+  it('should validate Configs/samples/template.json with real sing-box binary', () => {
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    const templatePath = path.resolve(process.cwd(), 'Configs/samples/template.json')
+    if (fs.existsSync(exePath) && fs.existsSync(templatePath)) {
+      expect(() => {
+        execFileSync(exePath, ['check', '-c', templatePath], { stdio: 'pipe' })
+      }).not.toThrow()
     }
+  })
+
+  it('should strip brackets from IPv6 server literals, generate /128 direct rule, and sanitize negative Hysteria2 bandwidths', () => {
+    const ipv6Link = 'vless://11111111-2222-3333-4444-555555555555@[2001:db8::1]:443?type=tcp&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&sni=github.com#IPv6Node'
+    const { config: ipv6Cfg } = convertVlessToSingBoxConfig(ipv6Link, 'home')
+    const outbounds = ipv6Cfg.outbounds as Record<string, unknown>[]
+    expect(outbounds[0].server).toBe('2001:db8::1')
+    const routeRules = (ipv6Cfg.route as Record<string, unknown>).rules as Record<string, unknown>[]
+    expect(routeRules.some(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('2001:db8::1/128') && r.outbound === 'direct')).toBe(true)
+
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      const tmpPath = path.join(os.tmpdir(), `singbox-ipv6-${Date.now()}.json`)
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(ipv6Cfg, null, 2), 'utf-8')
+        expect(() => execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })).not.toThrow()
+      } finally {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      }
+    }
+
+    const negHy2Link = 'hysteria2://pass@89.124.94.246:443?upmbps=-50&downmbps=0&sni=example.com#NegBw'
+    const { config: hy2Cfg } = convertVlessToSingBoxConfig(negHy2Link, 'home')
+    const hy2Out = (hy2Cfg.outbounds as Record<string, unknown>[])[0]
+    expect(hy2Out.up_mbps).toBe(100)
+    expect(hy2Out.down_mbps).toBe(250)
   })
 
   it('should validate generated config using real sing-box binary if present', () => {
