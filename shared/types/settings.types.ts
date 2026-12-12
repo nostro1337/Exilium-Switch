@@ -1,4 +1,7 @@
 import type { AppMode } from './vpn.types'
+import { AMSTERDAM_TIMEZONE, DEFAULT_REAL_TIMEZONE } from '../constants'
+
+export type WindowMaterial = 'mica' | 'fallback'
 
 export interface AppSettings {
   realZone: string
@@ -6,31 +9,30 @@ export interface AppSettings {
   autoStart: boolean
   minimizeToTray: boolean
   startMinimized: boolean
+  notificationsEnabled: boolean
+  winterTheme?: boolean
   activeProfileId?: string
   appMode?: AppMode
-  activeProfileIdByMode?: Partial<Record<AppMode, string>> | Record<string, string>
+  activeProfileIdByMode?: Partial<Record<AppMode, string>>
   coexistWithZapret?: boolean
   zapretScriptPath?: string
   wasZapretActive?: boolean
-  geminiApiKey?: string
-  aiEnabled?: boolean
-  aiTelemetryInterval?: number // in ms (e.g. 5000)
+  wasZapretService?: boolean
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  realZone: 'Tomsk Standard Time',
-  fakeZone: 'W. Europe Standard Time',
+  realZone: DEFAULT_REAL_TIMEZONE,
+  fakeZone: AMSTERDAM_TIMEZONE,
   autoStart: false,
   minimizeToTray: true,
   startMinimized: false,
+  notificationsEnabled: true,
+  winterTheme: true,
   activeProfileId: undefined,
   appMode: 'home',
   activeProfileIdByMode: {},
   coexistWithZapret: true,
   zapretScriptPath: undefined,
   wasZapretActive: false,
-  geminiApiKey: '',
-  aiEnabled: true,
-  aiTelemetryInterval: 5000
+  wasZapretService: false
 }
-

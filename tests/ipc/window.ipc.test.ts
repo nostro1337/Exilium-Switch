@@ -26,33 +26,35 @@ vi.mock('electron', () => ({
     quit: vi.fn(),
     getPath: vi.fn(() => 'C:\\MockAppData'),
     getAppPath: vi.fn(() => 'C:\\MockAppPath'),
-    getVersion: vi.fn(() => '1.6.2')
+    getVersion: vi.fn(() => '1.6.5')
   }
 }))
 
-vi.mock('../../electron/core/window-manager', () => ({
-  WindowManager: {
-    getInstance: vi.fn(() => ({
-      getWindow: vi.fn(() => mockWindow),
-      setQuitting: vi.fn()
-    }))
-  }
-}))
-
+let mockMinimizeToTray = false
 vi.mock('../../electron/services/settings.service', () => ({
   SettingsService: {
     getInstance: vi.fn(() => ({
-      loadSettings: vi.fn(() => ({ minimizeToTray: false }))
+      loadSettings: vi.fn(() => ({ minimizeToTray: mockMinimizeToTray }))
     }))
   }
 }))
 
+import { app } from 'electron'
 import { registerWindowIpc } from '../../electron/ipc/window.ipc'
 import { IPC_CHANNELS } from '../../shared/ipc-channels'
 
 describe('Window IPC Handlers Suite', () => {
+  const setQuittingMock = vi.fn()
+
   beforeEach(() => {
-    registerWindowIpc()
+    vi.clearAllMocks()
+    mockMaximized = false
+    mockMinimizeToTray = false
+    mockWindow.isDestroyed.mockReturnValue(false)
+    registerWindowIpc({
+      getMainWindow: () => mockWindow as any,
+      setQuitting: setQuittingMock
+    })
   })
 
   it('should handle WINDOW_MINIMIZE', () => {
@@ -79,7 +81,25 @@ describe('Window IPC Handlers Suite', () => {
   })
 
   it('should handle WINDOW_CLOSE when minimizeToTray is false', () => {
+    mockMinimizeToTray = false
     listeners[IPC_CHANNELS.WINDOW_CLOSE]()
     expect(mockWindow.hide).not.toHaveBeenCalled()
+    expect(setQuittingMock).toHaveBeenCalledWith(true)
+    expect(app.quit).toHaveBeenCalled()
+  })
+
+  it('should hide window on WINDOW_CLOSE when minimizeToTray is true', () => {
+    mockMinimizeToTray = true
+    listeners[IPC_CHANNELS.WINDOW_CLOSE]()
+    expect(mockWindow.hide).toHaveBeenCalled()
+    expect(app.quit).not.toHaveBeenCalled()
+  })
+
+  it('should not throw if window is already destroyed', async () => {
+    mockWindow.isDestroyed.mockReturnValue(true)
+    listeners[IPC_CHANNELS.WINDOW_MINIMIZE]()
+    listeners[IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE]()
+    expect(await handlers[IPC_CHANNELS.WINDOW_IS_MAXIMIZED]()).toBe(false)
+    expect(mockWindow.minimize).not.toHaveBeenCalled()
   })
 })

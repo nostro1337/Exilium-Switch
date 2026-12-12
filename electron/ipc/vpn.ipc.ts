@@ -2,13 +2,11 @@ import { ipcMain } from 'electron'
 import { IPC_CHANNELS } from '../../shared/ipc-channels'
 import { SingBoxService } from '../services/singbox.service'
 import { SettingsService } from '../services/settings.service'
-import { TelemetryService } from '../services/telemetry.service'
 import { StateMachine } from '../core/state-machine'
-import { TrayManager } from '../core/tray-manager'
-import { WindowManager } from '../core/window-manager'
 import type { AppMode } from '../../shared/types'
+import type { IpcRuntimeDeps } from './types'
 
-export function registerVpnIpc(): void {
+export function registerVpnIpc(deps?: Partial<IpcRuntimeDeps>): void {
   const singboxService = SingBoxService.getInstance()
   const settingsService = SettingsService.getInstance()
   const stateMachine = StateMachine.getInstance()
@@ -19,36 +17,56 @@ export function registerVpnIpc(): void {
 
   ipcMain.handle(IPC_CHANNELS.TOGGLE_VPN, async (_event, enable?: boolean) => {
     const res = await singboxService.toggle(enable)
-    TrayManager.getInstance().updateTrayMenu(res.isRunning)
-
-    // AI Sentinel telemetry is frozen; ensure background probing stays stopped to avoid
-    // spamming 5 VLESS connections every 5s and bloating session logs.
+    deps?.onTrayRefresh?.(res.isRunning)
     try {
-      if (!res.isRunning) {
-        TelemetryService.getInstance().stopMonitoring()
-      }
+      const status = await singboxService.getStatus()
+      deps?.broadcast?.(IPC_CHANNELS.STATUS_UPDATED, status)
     } catch {}
-
     return res
   })
 
   ipcMain.handle(IPC_CHANNELS.SET_APP_MODE, async (_event, mode: AppMode) => {
+    if (mode !== 'home' && mode !== 'office') {
+      return { success: false, mode: 'home' as AppMode, error: `Некорректный режим: ${String(mode)}` }
+    }
+
     return await stateMachine.withLock(async () => {
       const isRunning = await singboxService.isRunning()
+      let updatedSettings = settingsService.loadSettings()
+
       if (isRunning) {
-        // Gracefully switch mode: stop current tunnel, update mode, restart
         await singboxService.toggle(false)
-        settingsService.saveSettings({ appMode: mode })
-        await singboxService.toggle(true)
-      } else {
-        settingsService.saveSettings({ appMode: mode })
+        updatedSettings = settingsService.saveSettings({ appMode: mode })
+        deps?.broadcast?.(IPC_CHANNELS.SETTINGS_UPDATED, updatedSettings)
+        deps?.broadcast?.(IPC_CHANNELS.PROFILES_UPDATED)
+
+        const restartRes = await singboxService.toggle(true)
+        deps?.onTrayRefresh?.(restartRes.isRunning)
+
+        try {
+          const status = await singboxService.getStatus()
+          deps?.broadcast?.(IPC_CHANNELS.STATUS_UPDATED, status)
+        } catch {}
+
+        if (!restartRes.success) {
+          return {
+            success: false,
+            mode,
+            error: restartRes.error || 'Не удалось перезапустить туннель в новом режиме'
+          }
+        }
+        return { success: true, mode }
       }
 
-      const window = WindowManager.getInstance().getWindow()
-      if (window && !window.isDestroyed()) {
+      updatedSettings = settingsService.saveSettings({ appMode: mode })
+      deps?.broadcast?.(IPC_CHANNELS.SETTINGS_UPDATED, updatedSettings)
+      deps?.broadcast?.(IPC_CHANNELS.PROFILES_UPDATED)
+      deps?.onTrayRefresh?.(false)
+
+      try {
         const status = await singboxService.getStatus()
-        window.webContents.send(IPC_CHANNELS.STATUS_UPDATED, status)
-      }
+        deps?.broadcast?.(IPC_CHANNELS.STATUS_UPDATED, status)
+      } catch {}
 
       return { success: true, mode }
     })

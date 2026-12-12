@@ -18,8 +18,10 @@ describe('Path Utilities Icon Copy Branch Coverage', () => {
       try { fs.unlinkSync(pngPath) } catch {}
     }
 
-    const icons = ensureCachedIcons()
-    expect(icons.icoPath).toBe(icoPath)
-    expect(icons.pngPath).toBe(pngPath)
+    const icons = ensureCachedIcons(true)
+    expect(path.dirname(icons.icoPath)).toBe(appData)
+    expect(path.basename(icons.icoPath)).toMatch(/^app_icon(?:_[0-9a-f]{8})?\.ico$/)
+    expect(path.dirname(icons.pngPath)).toBe(appData)
+    expect(path.basename(icons.pngPath)).toMatch(/^app_icon(?:_[0-9a-f]{8})?\.png$/)
   })
 })

@@ -1,44 +1,52 @@
 import { app, ipcMain } from 'electron'
 import { IPC_CHANNELS } from '../../shared/ipc-channels'
-import { WindowManager } from '../core/window-manager'
 import { SettingsService } from '../services/settings.service'
 import { LogService } from '../services/log.service'
+import type { IpcRuntimeDeps } from './types'
 
-export function registerWindowIpc(): void {
+export function registerWindowIpc(deps?: Partial<IpcRuntimeDeps>): void {
   ipcMain.on(IPC_CHANNELS.WINDOW_MINIMIZE, () => {
-    WindowManager.getInstance().getWindow()?.minimize()
-    LogService.getInstance().addLog('Окно приложения свернуто.', 'info')
+    const win = deps?.getMainWindow?.() ?? null
+    if (win && !win.isDestroyed()) {
+      win.minimize()
+    }
+    LogService.getInstance().writeTechnicalLog('Window minimized.', 'info', 'system')
   })
 
   ipcMain.on(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE, () => {
-    const win = WindowManager.getInstance().getWindow()
+    const win = deps?.getMainWindow?.() ?? null
     if (win && !win.isDestroyed()) {
       if (win.isMaximized()) {
         win.unmaximize()
-        LogService.getInstance().addLog('Окно восстановлено к стандартному размеру.', 'info')
+        LogService.getInstance().writeTechnicalLog('Window unmaximized.', 'info', 'system')
       } else {
         win.maximize()
-        LogService.getInstance().addLog('Окно развернуто на весь экран.', 'info')
+        LogService.getInstance().writeTechnicalLog('Window maximized.', 'info', 'system')
       }
     }
   })
 
   ipcMain.handle(IPC_CHANNELS.WINDOW_IS_MAXIMIZED, () => {
-    const win = WindowManager.getInstance().getWindow()
+    const win = deps?.getMainWindow?.() ?? null
     return win && !win.isDestroyed() ? win.isMaximized() : false
+  })
+
+  ipcMain.handle(IPC_CHANNELS.WINDOW_GET_MATERIAL, () => {
+    return deps?.getWindowMaterial?.() ?? 'fallback'
   })
 
   ipcMain.on(IPC_CHANNELS.WINDOW_CLOSE, () => {
     const settings = SettingsService.getInstance().loadSettings()
-    const windowManager = WindowManager.getInstance()
-    const window = windowManager.getWindow()
+    const win = deps?.getMainWindow?.() ?? null
 
     if (settings.minimizeToTray) {
-      LogService.getInstance().addLog('Окно закрыто в фоновый режим (системный трей).', 'info')
-      window?.hide()
+      LogService.getInstance().writeTechnicalLog('Window hidden to system tray.', 'info', 'system')
+      if (win && !win.isDestroyed()) {
+        win.hide()
+      }
     } else {
-      LogService.getInstance().addLog('Завершение работы приложения...', 'info')
-      windowManager.setQuitting(true)
+      LogService.getInstance().writeTechnicalLog('Application quitting...', 'info', 'system')
+      deps?.setQuitting?.(true)
       app.quit()
     }
   })

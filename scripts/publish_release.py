@@ -2,17 +2,43 @@ import subprocess
 import os
 import sys
 import json
+import re
 import urllib.request
 import urllib.error
 
 sys.stdout.reconfigure(encoding='utf-8')
 sys.stderr.reconfigure(encoding='utf-8')
 
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def extract_changelog_section(version: str) -> str:
+    """Extract clean editorial release notes for `version` from CHANGELOG.md."""
+    changelog_path = os.path.join(ROOT_DIR, "CHANGELOG.md")
+    if os.path.exists(changelog_path):
+        try:
+            with open(changelog_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            pattern = re.compile(
+                rf"^##\s+v?{re.escape(version)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                re.MULTILINE | re.DOTALL,
+            )
+            match = pattern.search(content)
+            if match:
+                body = match.group(1).strip()
+                if body:
+                    return f"## Exilium Switch v{version}\n\n{body}\n"
+        except Exception as exc:
+            print(f"Предупреждение: не удалось прочитать CHANGELOG.md: {exc}")
+
+    return f"## Exilium Switch v{version}\n\n- Обновление приложения Exilium Switch.\n"
+
+
 # 1. Чтение версии из package.json
-pkg_path = os.path.join(os.path.dirname(__file__), "..", "package.json")
+pkg_path = os.path.join(ROOT_DIR, "package.json")
 with open(pkg_path, "r", encoding="utf-8") as f:
     pkg_data = json.load(f)
-version = pkg_data.get("version", "1.6.5")
+version = pkg_data.get("version", "2.0.0")
 
 print(f"=== Подготовка релиза Exilium Switch v{version} ===")
 
@@ -32,7 +58,7 @@ env["GITHUB_TOKEN"] = token
 
 # 3. Сборка Vite и TypeScript
 print("\n[1/3] Компиляция frontend и electron (npm run build)...")
-res_build = subprocess.run(["npm.cmd", "run", "build"], cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), env=env)
+res_build = subprocess.run(["npm.cmd", "run", "build"], cwd=ROOT_DIR, env=env)
 if res_build.returncode != 0:
     print("Ошибка сборки!")
     sys.exit(res_build.returncode)
@@ -44,30 +70,15 @@ res_pub = subprocess.run([
     "--win",
     "--publish", "always",
     "--config.directories.output=release/Versions"
-], cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), env=env)
+], cwd=ROOT_DIR, env=env)
 
 if res_pub.returncode != 0:
     print("Ошибка публикации electron-builder!")
     sys.exit(res_pub.returncode)
 
 # 5. Обновление метаданных релиза (Title и Changelog) через GitHub API
-print("\n[3/3] Обновление описания и чейнджлога релиза на GitHub...")
-release_body = f"""# 🇺🇸 Exilium Switch v{version} — авто-подмена часового пояса США (Eastern Time) для US-профилей
-
-## 🔥 Что нового в v{version}:
-
-### 1. 🇺🇸 Автоматическая геолокационная синхронизация Resident Shield для профилей США
-- При активации профиля с меткой `🇺🇸` / `США` / `USA` / `US` **Resident Shield** автоматически переводит системный часовой пояс Windows в **`Eastern Standard Time` (`America/New_York`, UTC-5)** вместо европейского `W. Europe Standard Time`.
-- Для европейских (NL) профилей по-прежнему используется `W. Europe Standard Time` (Амстердам).
-- При отключении или аварийном восстановлении (`Failsafe`) реальный часовой пояс Windows всегда возвращается автоматически.
-
-### 2. 🧪 Quality Gate
-- **100%** автоматизированных тестов Vitest пройдены успешно.
-- Покрытие кода: **>87% Lines**, **>90% Funcs**, **0 ошибок** TypeScript и Vite.
-
----
-**Разработчик:** Nostro | **Репозиторий:** [Exilium-Switch](https://github.com/nostro1337/Exilium-Switch)
-"""
+print("\n[3/3] Обновление описания релиза на GitHub из CHANGELOG.md...")
+release_body = extract_changelog_section(version)
 
 try:
     tag_name = f"v{version}"
@@ -83,7 +94,6 @@ try:
         rel_info = json.loads(response.read().decode())
         release_id = rel_info["id"]
 
-    # Обновляем заголовок и тело
     patch_data = json.dumps({
         "name": f"Exilium Switch v{version}",
         "body": release_body,
@@ -103,9 +113,9 @@ try:
         method="PATCH"
     )
     with urllib.request.urlopen(patch_req) as response:
-        print("✓ Метаданные и чейнджлог релиза успешно обновлены!")
+        print("Метаданные и описание релиза успешно обновлены.")
 
 except Exception as e:
     print(f"Предупреждение: Не удалось обновить тело релиза через API: {e}")
 
-print(f"\n✨ УСПЕХ: РЕЛИЗ v{version} ПОЛНОСТЬЮ СОБРАН И ОПУБЛИКОВАН НА GITHUB!")
+print(f"\nУСПЕХ: РЕЛИЗ v{version} СОБРАН И ОПУБЛИКОВАН НА GITHUB.")

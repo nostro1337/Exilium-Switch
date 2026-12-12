@@ -9,28 +9,37 @@ export const IPC_CHANNELS = {
   GET_SETTINGS: 'get-settings',
   SAVE_SETTINGS: 'save-settings',
   SETTINGS_UPDATED: 'settings-updated',
+  PICK_ZAPRET_SCRIPT: 'settings:pick-zapret-script',
+  DETECT_SYSTEM_TIMEZONE: 'settings:detect-system-timezone',
 
   // Profiles
   GET_PROFILES: 'get-profiles',
   IMPORT_PROFILE: 'import-profile',
   IMPORT_VLESS_LINK: 'import-vless-link',
   SELECT_PROFILE: 'select-profile',
+  RENAME_PROFILE: 'rename-profile',
   DELETE_PROFILE: 'delete-profile',
   PROFILES_CLEAR_ALL: 'profiles:clear-all',
+  PROFILES_UPDATED: 'profiles-updated',
 
-  // Audit & Telemetry
+  // Audit, Diagnostics & Network
   RUN_SYSTEM_AUDIT: 'run-system-audit',
+  SYSTEM_AUTO_FIX: 'system:auto-fix',
+  CHECK_SERVICES_HEALTH: 'connectivity:check-services',
+  OPEN_DIAGNOSIS_MODAL: 'open-diagnosis-modal',
   TEST_LATENCY: 'test-latency',
   IS_DEV_BUILD: 'is-dev-build',
 
   // Logs
   SING_BOX_LOG: 'sing-box-log',
   GET_RECENT_LOGS: 'get-recent-logs',
+  LOGS_CLEAR: 'logs:clear',
   EXPORT_LOGS: 'export-logs',
   OPEN_LOGS_FOLDER: 'open-logs-folder',
 
-  // Updater
+  // Auto Updater
   GET_APP_VERSION: 'get-app-version',
+  GET_RELEASE_NOTES: 'updater:get-release-notes',
   CHECK_FOR_UPDATES: 'updater:check',
   START_UPDATE_DOWNLOAD: 'updater:start-download',
   QUIT_AND_INSTALL_UPDATE: 'updater:quit-and-install',
@@ -42,18 +51,6 @@ export const IPC_CHANNELS = {
   UPDATER_ERROR: 'updater:error',
   OPEN_UPDATE_MODAL: 'open-update-modal',
 
-  // AI Sentinel & Telemetry (FROZEN - BETA)
-  AI_EXPLAIN_LOG: 'ai:explain-log',
-  AI_GET_CARD: 'ai:get-card',
-  AI_GET_ALL_CARDS: 'ai:get-all-cards',
-  AI_CLEAR_CACHE: 'ai:clear-cache',
-  AI_GET_CACHE_STATS: 'ai:get-cache-stats',
-  AI_TEST_CONNECTION: 'ai:test-connection',
-  AI_GET_TELEMETRY: 'ai:get-telemetry',
-  AI_TELEMETRY_UPDATED: 'ai:telemetry-updated',
-  AI_VERDICT_UPDATED: 'ai:verdict-updated',
-  AI_EXPLAIN_AUDIT: 'ai:explain-audit',
-
   // Speedtest Engine
   RUN_SPEEDTEST: 'speedtest:run',
   CANCEL_SPEEDTEST: 'speedtest:cancel',
@@ -64,6 +61,7 @@ export const IPC_CHANNELS = {
   WINDOW_TOGGLE_MAXIMIZE: 'window-toggle-maximize',
   WINDOW_IS_MAXIMIZED: 'window-is-maximized',
   WINDOW_MAXIMIZED_CHANGED: 'window-maximized-changed',
+  WINDOW_GET_MATERIAL: 'window-get-material',
   WINDOW_CLOSE: 'window-close'
 } as const
 

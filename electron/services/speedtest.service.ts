@@ -1,11 +1,11 @@
-import { WindowManager } from '../core/window-manager'
 import { NetworkService } from './network.service'
 import { LogService } from './log.service'
-import { IPC_CHANNELS } from '../../shared/ipc-channels'
 import type { SpeedtestProgress, SpeedtestResult } from '../../shared/types/speedtest.types'
 
 const DOWNLOAD_ENDPOINT = 'https://speed.cloudflare.com/__down?bytes=10000000'
 const UPLOAD_ENDPOINT = 'https://speed.cloudflare.com/__up'
+
+type ProgressListener = (progress: SpeedtestProgress) => void
 
 export class SpeedtestService {
   private static instance: SpeedtestService | null = null
@@ -13,6 +13,7 @@ export class SpeedtestService {
   private isRunning = false
   private lastResult: SpeedtestResult | null = null
   private lastBroadcastTime = 0
+  private progressListener: ProgressListener | null = null
 
   private constructor() {}
 
@@ -23,6 +24,10 @@ export class SpeedtestService {
     return SpeedtestService.instance
   }
 
+  public setProgressListener(listener: ProgressListener | null): void {
+    this.progressListener = listener
+  }
+
   public getLastResult(): SpeedtestResult | null {
     return this.lastResult
   }
@@ -31,7 +36,7 @@ export class SpeedtestService {
     if (this.isRunning && this.abortController) {
       this.abortController.abort()
       this.isRunning = false
-      LogService.getInstance().addLog('Замер скорости отменен пользователем', 'info', undefined, 'traffic')
+      LogService.getInstance().addLog('Проверка скорости остановлена.', 'info', 'system')
       this.broadcastProgress({
         stage: 'idle',
         progressPct: 0,
@@ -39,29 +44,38 @@ export class SpeedtestService {
         pingMs: null,
         downloadMbps: null,
         uploadMbps: null
-      })
+      }, true)
     }
+  }
+
+  private isAbortError(err: unknown, signal: AbortSignal): boolean {
+    if (signal.aborted) return true
+    if (err instanceof Error && (err.name === 'AbortError' || err.message === 'Замер отменен')) {
+      return true
+    }
+    return false
   }
 
   public async runSpeedtest(): Promise<SpeedtestResult> {
     if (this.isRunning) {
       if (this.lastResult) return this.lastResult
-      throw new Error('Speedtest уже запущен')
+      throw new Error('Проверка скорости уже запущена')
     }
 
     this.isRunning = true
-    this.abortController = new AbortController()
-    const signal = this.abortController.signal
+    const controller = new AbortController()
+    this.abortController = controller
+    const signal = controller.signal
     const logService = LogService.getInstance()
 
-    logService.addLog('Запуск комплексного замера скорости канала (Ping, Download, Upload)...', 'info', undefined, 'traffic')
+    logService.addLog('Запущена проверка скорости соединения...', 'info', 'system')
 
     let pingMs: number | null = null
     let downloadMbps: number | null = null
     let uploadMbps: number | null = null
 
     try {
-      // 1. Stage: Ping
+      // 1. Stage: Ping (0% -> 25%)
       this.broadcastProgress({
         stage: 'ping',
         progressPct: 15,
@@ -69,15 +83,19 @@ export class SpeedtestService {
         pingMs: null,
         downloadMbps: null,
         uploadMbps: null
-      })
+      }, true)
 
       const netRes = await NetworkService.getInstance().testLatency()
       pingMs = netRes.latencyMs
-      logService.addLog(`Speedtest: Ping зафиксирован на уровне ${pingMs !== null ? pingMs + ' ms' : '—'}`, 'info', undefined, 'traffic')
+      logService.writeTechnicalLog(`Speedtest ping: ${pingMs !== null ? pingMs + ' ms' : 'n/a'}`, 'info', 'traffic')
 
-      if (signal.aborted) throw new Error('Замер отменен')
+      if (signal.aborted) {
+        const abortErr = new Error('Замер отменен')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
 
-      // 2. Stage: Download Speed
+      // 2. Stage: Download Speed (25% -> 65%)
       this.broadcastProgress({
         stage: 'download',
         progressPct: 25,
@@ -85,12 +103,13 @@ export class SpeedtestService {
         pingMs,
         downloadMbps: null,
         uploadMbps: null
-      })
+      }, true)
 
       downloadMbps = await this.measureDownload(signal, (currentSpeed, pct) => {
+        const clampedPct = Math.max(0, Math.min(1, pct))
         this.broadcastProgress({
           stage: 'download',
-          progressPct: 25 + Math.round(pct * 0.4),
+          progressPct: Math.min(65, 25 + Math.round(clampedPct * 40)),
           currentSpeedMbps: currentSpeed,
           pingMs,
           downloadMbps: currentSpeed,
@@ -98,11 +117,15 @@ export class SpeedtestService {
         })
       })
 
-      logService.addLog(`Speedtest: Входящая скорость: ${downloadMbps} Mbps`, 'info', undefined, 'traffic')
+      logService.writeTechnicalLog(`Speedtest download: ${downloadMbps} Mbps`, 'info', 'traffic')
 
-      if (signal.aborted) throw new Error('Замер отменен')
+      if (signal.aborted) {
+        const abortErr = new Error('Замер отменен')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
 
-      // 3. Stage: Upload Speed
+      // 3. Stage: Upload Speed (65% -> 99%)
       this.broadcastProgress({
         stage: 'upload',
         progressPct: 65,
@@ -110,12 +133,13 @@ export class SpeedtestService {
         pingMs,
         downloadMbps,
         uploadMbps: null
-      })
+      }, true)
 
       uploadMbps = await this.measureUpload(signal, (currentSpeed, pct) => {
+        const clampedPct = Math.max(0, Math.min(1, pct))
         this.broadcastProgress({
           stage: 'upload',
-          progressPct: 65 + Math.round(pct * 0.35),
+          progressPct: Math.min(99, 65 + Math.round(clampedPct * 35)),
           currentSpeedMbps: currentSpeed,
           pingMs,
           downloadMbps,
@@ -123,9 +147,15 @@ export class SpeedtestService {
         })
       })
 
-      logService.addLog(`Speedtest: Исходящая скорость: ${uploadMbps} Mbps`, 'info', undefined, 'traffic')
+      logService.writeTechnicalLog(`Speedtest upload: ${uploadMbps} Mbps`, 'info', 'traffic')
 
-      // 4. Completed
+      if (signal.aborted) {
+        const abortErr = new Error('Замер отменен')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
+
+      // 4. Completed (100%)
       const result: SpeedtestResult = {
         pingMs,
         downloadMbps,
@@ -143,13 +173,16 @@ export class SpeedtestService {
         uploadMbps
       }, true)
 
-      logService.addLog(`✓ Speedtest завершен: Ping ${pingMs ?? 0}ms | Вх: ${downloadMbps} Mbps | Исх: ${uploadMbps} Mbps`, 'success', undefined, 'traffic')
+      logService.addLog(`Скорость: пинг ${pingMs ?? '—'} мс · загрузка ${downloadMbps} Мбит/с · отдача ${uploadMbps} Мбит/с`, 'success', 'system')
       return result
-    } catch (err: any) {
-      const errorMsg = err?.message || 'Ошибка тестирования скорости'
-      if (!signal.aborted) {
-        logService.addLog(`Speedtest ошибка: ${errorMsg}`, 'warn', undefined, 'traffic')
+    } catch (err: unknown) {
+      if (this.isAbortError(err, signal)) {
+        // Do NOT overwrite the 'idle' state emitted by cancel() with an 'error' state
+        throw err
       }
+
+      const errorMsg = err instanceof Error ? err.message : 'Ошибка проверки скорости'
+      logService.addLog(`Не удалось измерить скорость: ${errorMsg}`, 'warn', 'system')
       this.broadcastProgress({
         stage: 'error',
         progressPct: 0,
@@ -161,8 +194,10 @@ export class SpeedtestService {
       }, true)
       throw err
     } finally {
-      this.isRunning = false
-      this.abortController = null
+      if (this.abortController === controller) {
+        this.isRunning = false
+        this.abortController = null
+      }
     }
   }
 
@@ -196,8 +231,8 @@ export class SpeedtestService {
       const totalElapsedSec = Math.max(0.05, (Date.now() - startTime) / 1000)
       const finalMbps = Math.round(((totalBytes * 8) / (totalElapsedSec * 1000000)) * 10) / 10
       return Math.max(0.1, finalMbps)
-    } catch (err: any) {
-      if (signal.aborted) throw err
+    } catch (err: unknown) {
+      if (this.isAbortError(err, signal)) throw err
       if (totalBytes > 100000) {
         const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000)
         return Math.round(((totalBytes * 8) / (elapsedSec * 1000000)) * 10) / 10
@@ -233,8 +268,7 @@ export class SpeedtestService {
       const finalMbps = Math.round(((uploadBytes * 8) / (totalElapsedSec * 1000000)) * 10) / 10
       onProgress(finalMbps, 1)
       return Math.max(0.1, finalMbps)
-    } catch (err: any) {
-      if (signal.aborted) throw err
+    } catch (err: unknown) {
       throw err
     }
   }
@@ -245,6 +279,6 @@ export class SpeedtestService {
       return
     }
     this.lastBroadcastTime = now
-    WindowManager.getInstance().broadcast(IPC_CHANNELS.SPEEDTEST_PROGRESS, progress)
+    this.progressListener?.(progress)
   }
 }

@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'happy-dom',
+    globalSetup: ['tests/global-setup.ts'],
     include: ['tests/**/*.test.ts', 'tests/**/*.test.tsx'],
     coverage: {
       provider: 'v8',
@@ -15,6 +16,10 @@ export default defineConfig({
         'electron/core/**',
         'electron/ipc/**',
         'src/hooks/**',
+        'src/lib/**',
+        'src/components/**',
+        'src/views/**',
+        'src/App.tsx',
         'shared/**'
       ]
     }

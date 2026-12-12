@@ -1,8 +1,12 @@
 import net from 'node:net'
 import fs from 'node:fs'
-import { execFileAsync } from '../utils/exec'
-import { DEFAULT_PING_TARGET } from '../core/constants'
+import { execFileAsync, runPowerShell } from '../utils/exec'
+import { DEFAULT_PING_TARGET } from '../../shared/constants'
 import { ProfileService } from './profile.service'
+import type { SavedAdapterDns } from './resident-state'
+
+const VIRTUAL_ADAPTER_PATTERN =
+  /sing-?box|wintun|tap|virtual|hyper-v|vethernet|loopback|tailscale|wireguard|zerotier|outline|hotspotshield|radmin|hamachi/i
 
 export class NetworkService {
   private static instance: NetworkService
@@ -20,6 +24,11 @@ export class NetworkService {
     return NetworkService.instance
   }
 
+  public clearAdapterCache(): void {
+    this.physicalAdaptersCache = null
+    this.lastAdapterScan = 0
+  }
+
   public notifyTunnelStarted(timestamp = Date.now()): void {
     this.lastTunnelStartTime = timestamp
   }
@@ -32,17 +41,49 @@ export class NetworkService {
     return this.lastTunnelStartTime
   }
 
+  /**
+   * Discover active physical network adapters using UTF-8 PowerShell JSON (CP866-safe on Russian Windows),
+   * with fallback to netsh and safe defaults.
+   */
   public async getPhysicalAdapters(forceRefresh = false): Promise<string[]> {
     const now = Date.now()
     if (!forceRefresh && this.physicalAdaptersCache && (now - this.lastAdapterScan < this.adapterCacheTtl)) {
       return this.physicalAdaptersCache
     }
 
-    const virtualPattern = /sing-?box|wintun|tap|virtual|hyper-v|vethernet|loopback|tailscale|wireguard|zerotier|outline|hotspotshield|radmin|hamachi/i
-
-    // 1. Ultra-fast detection via netsh interface show interface (~15ms)
+    // 1. Primary: UTF-8 PowerShell JSON query (immune to CP866 mojibake on Cyrillic adapter names)
     try {
-      const { stdout } = await execFileAsync('netsh.exe', ['interface', 'show', 'interface'])
+      const psScript = `
+        $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object -ExpandProperty Name)
+        if ($phys.Count -eq 0) {
+          $phys = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.Status -eq 'Up' -and
+            $_.InterfaceDescription -notmatch 'sing-?box|Wintun|TAP|Virtual|Hyper-V|Tailscale|WireGuard|ZeroTier|Outline|HotspotShield|Loopback|Radmin|Hamachi' -and
+            $_.Name -notmatch 'sing-?box|Wintun|TAP|Virtual|Hyper-V|vEthernet|Tailscale|WireGuard|ZeroTier|Outline|HotspotShield|Loopback|Radmin|Hamachi'
+          } | Select-Object -ExpandProperty Name)
+        }
+        ConvertTo-Json -InputObject @($phys) -Compress
+      `
+      const stdout = await runPowerShell(psScript, 8000)
+      if (stdout) {
+        const parsed = JSON.parse(stdout) as unknown
+        const list = Array.isArray(parsed) ? parsed : (typeof parsed === 'string' ? [parsed] : [])
+        const names = list
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map(s => s.trim())
+          .filter(name => !VIRTUAL_ADAPTER_PATTERN.test(name))
+
+        if (names.length > 0) {
+          this.physicalAdaptersCache = names
+          this.lastAdapterScan = now
+          return names
+        }
+      }
+    } catch {}
+
+    // 2. Fallback: netsh interface show interface (works even if WMI/CIM is degraded)
+    try {
+      const { stdout } = await execFileAsync('netsh.exe', ['interface', 'show', 'interface'], { timeout: 5000 })
       const lines = stdout.split(/\r?\n/)
       const names: string[] = []
 
@@ -66,7 +107,7 @@ export class NetworkService {
         }
         if (name && state) {
           const isConnected = state === 'connected' || state === 'подключен' || state === 'подключено' || state === 'up'
-          if (isConnected && !virtualPattern.test(name)) {
+          if (isConnected && !VIRTUAL_ADAPTER_PATTERN.test(name)) {
             names.push(name)
           }
         }
@@ -79,34 +120,60 @@ export class NetworkService {
       }
     } catch {}
 
-    // 2. Fallback via PowerShell Get-NetAdapter
-    try {
-      const { stdout } = await execFileAsync('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        '(Get-NetAdapter -Physical | Where-Object Status -eq Up).Name'
-      ])
-      const names = stdout.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean)
-      if (names.length > 0) {
-        this.physicalAdaptersCache = names
-        this.lastAdapterScan = now
-        return names
-      }
+    const fallback = ['Ethernet', 'Ethernet 2', 'Wi-Fi']
+    this.physicalAdaptersCache = fallback
+    this.lastAdapterScan = now
+    return fallback
+  }
 
-      const fallback = await execFileAsync('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        '(Get-NetAdapter | Where-Object Status -eq Up | Where-Object InterfaceDescription -notmatch "sing-box|Wintun|TAP|Virtual|Hyper-V|Tailscale|WireGuard|ZeroTier|Outline|HotspotShield").Name'
-      ])
-      const fallbackNames = fallback.stdout.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean)
-      const result = fallbackNames.length > 0 ? fallbackNames : ['Ethernet', 'Ethernet 2', 'Wi-Fi']
-      this.physicalAdaptersCache = result
-      this.lastAdapterScan = now
-      return result
+  /**
+   * Read current IPv4 DNS settings (DHCP vs Static) for each adapter before Resident Shield modifies them.
+   */
+  public async getAdapterDnsConfigs(adapters: string[]): Promise<SavedAdapterDns[]> {
+    if (!adapters.length) return []
+
+    try {
+      const encodedAdapters = Buffer.from(JSON.stringify(adapters), 'utf8').toString('base64')
+      const psScript = `
+        $names = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedAdapters}')) | ConvertFrom-Json
+        $results = @()
+        foreach ($name in @($names)) {
+          try {
+            $adapter = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
+            $dns = Get-DnsClientServerAddress -InterfaceAlias $name -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            $addrs = @()
+            if ($dns -and $dns.ServerAddresses) { $addrs = @($dns.ServerAddresses) }
+            $isDhcp = $true
+            if ($adapter -and $adapter.InterfaceGuid) {
+              $regPath = "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\$($adapter.InterfaceGuid)"
+              $ns = (Get-ItemProperty -Path $regPath -Name NameServer -ErrorAction SilentlyContinue).NameServer
+              if ($ns -and $ns.Trim().Length -gt 0) { $isDhcp = $false }
+            }
+            $results += [PSCustomObject]@{
+              interfaceAlias = [string]$name
+              isDhcp = [bool]$isDhcp
+              serverAddresses = @($addrs)
+            }
+          } catch {}
+        }
+        ConvertTo-Json -InputObject @($results) -Compress -Depth 4
+      `
+      const stdout = await runPowerShell(psScript, 8000)
+      if (!stdout) return []
+      const parsed = JSON.parse(stdout) as unknown
+      const arr = Array.isArray(parsed) ? parsed : [parsed]
+      return arr
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map(item => ({
+          interfaceAlias: String(item.interfaceAlias || ''),
+          isDhcp: Boolean(item.isDhcp),
+          serverAddresses: Array.isArray(item.serverAddresses)
+            ? item.serverAddresses.map(String).filter(Boolean)
+            : []
+        }))
+        .filter(item => item.interfaceAlias.length > 0)
     } catch {
-      return ['Ethernet', 'Ethernet 2', 'Wi-Fi']
+      return []
     }
   }
 
@@ -115,10 +182,10 @@ export class NetworkService {
       return
     }
     try {
-      await execFileAsync('ipconfig.exe', ['/flushdns'])
+      await execFileAsync('ipconfig.exe', ['/flushdns'], { timeout: 5000 })
     } catch {}
     try {
-      await execFileAsync('nbtstat.exe', ['-R'])
+      await execFileAsync('nbtstat.exe', ['-R'], { timeout: 5000 })
     } catch {}
   }
 
@@ -145,7 +212,7 @@ export class NetworkService {
     const port = targetPort || resolved.port
     const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1'
 
-    // 0. Ensure a brief stabilization delay (500-600ms) before the first latency test ping after tunnel start
+    // Ensure a brief stabilization delay (550ms) before the first latency test ping after tunnel start
     if (this.lastTunnelStartTime > 0) {
       const startTime = this.lastTunnelStartTime
       this.lastTunnelStartTime = 0
@@ -161,7 +228,7 @@ export class NetworkService {
       const { stdout } = await execFileAsync('ping.exe', ['-n', '2', '-w', '1200', host], { timeout: 3000 })
       const minValidMs = isLoopback ? 1 : 3
 
-      // Look for Windows summary line first (Average = XXms / Среднее = XX мсек)
+      // Summary line (EN/RU)
       const avgMatch = stdout.match(/(?:Average|Среднее)\s*=\s*(\d+)\s*(?:ms|мс)?/i)
       if (avgMatch && avgMatch[1]) {
         const avgVal = parseInt(avgMatch[1], 10)
@@ -170,7 +237,7 @@ export class NetworkService {
         }
       }
 
-      // If summary is missing, parse individual reply lines (EN/RU UTF-8)
+      // Individual reply lines (EN/RU UTF-8)
       const matches = Array.from(stdout.matchAll(/(?:time|время)[=<](\d+)\s*(?:ms|мс)?/gi))
       if (matches.length > 0) {
         const values = matches
@@ -182,8 +249,7 @@ export class NetworkService {
         }
       }
 
-      // Locale/codepage-agnostic fallback for Windows OEM CP866 mojibake:
-      // e.g. "Ответ от ...: число байт=32 время=94мс TTL=58" decoded as UTF-8 still preserves "=94... TTL=58"
+      // Locale/codepage-agnostic fallback for Windows OEM CP866 mojibake
       const ttlAnchoredMatches = Array.from(stdout.matchAll(/[=<](\d+)[^\r\n=\s]*\s+TTL=\d+/gi))
       if (ttlAnchoredMatches.length > 0) {
         const values = ttlAnchoredMatches
@@ -227,4 +293,3 @@ export class NetworkService {
     }
   }
 }
-

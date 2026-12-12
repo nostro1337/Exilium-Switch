@@ -1,40 +1,58 @@
 /** @type {import('tailwindcss').Config} */
 export default {
   content: [
-    "./index.html",
-    "./src/**/*.{js,ts,jsx,tsx}",
+    './index.html',
+    './src/**/*.{js,ts,jsx,tsx}'
   ],
   darkMode: 'class',
   theme: {
     extend: {
       colors: {
-        mono: {
-          950: '#050505',
-          900: '#0a0a0a',
-          850: '#111111',
-          800: '#171717',
-          750: '#1f1f1f',
-          700: '#262626',
-          600: '#383838',
-          500: '#525252',
-          400: '#737373',
-          300: '#a3a3a3',
-          200: '#d4d4d4',
-          100: '#f5f5f5',
-          50: '#ffffff'
+        obsidian: {
+          950: '#070709',
+          900: '#0a0a0c',
+          850: '#101013',
+          800: '#16161a',
+          750: '#1d1d22',
+          700: '#26262c'
+        },
+        gem: {
+          emerald: '#34d399',
+          amber: '#fbbf24',
+          rose: '#fb7185'
         }
       },
       fontFamily: {
-        sans: ['"Segoe UI Variable Display"', '"Segoe UI"', '-apple-system', 'BlinkMacSystemFont', 'system-ui', 'sans-serif'],
-        mono: ['"Cascadia Code"', '"Consolas"', '"Courier New"', 'monospace']
+        sans: [
+          '"Segoe UI Variable Text"',
+          '"Segoe UI Variable Display"',
+          '"Segoe UI"',
+          '-apple-system',
+          'BlinkMacSystemFont',
+          'system-ui',
+          'sans-serif'
+        ],
+        mono: [
+          '"Cascadia Code"',
+          '"JetBrains Mono"',
+          '"Consolas"',
+          'ui-monospace',
+          'monospace'
+        ]
+      },
+      borderRadius: {
+        fluent: '12px',
+        'fluent-lg': '16px',
+        'fluent-xl': '20px'
       },
       boxShadow: {
-        'mono-glow': '0 0 35px rgba(255, 255, 255, 0.25)',
-        'mono-card': '0 4px 20px rgba(0, 0, 0, 0.6)',
-        'mono-switch-on': '0 0 35px rgba(255, 255, 255, 0.35), inset 0 0 15px rgba(255, 255, 255, 0.15)',
-        'mono-switch-off': '0 8px 24px rgba(0, 0, 0, 0.8), inset 0 1px 2px rgba(255, 255, 255, 0.1)'
+        'glass-card': 'inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.36)',
+        'glass-card-hover': 'inset 0 1px 0 rgba(255, 255, 255, 0.13), 0 12px 30px rgba(0, 0, 0, 0.48)',
+        'glass-elevated': 'inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 18px 48px rgba(0, 0, 0, 0.65)',
+        'orb-off': 'inset 0 1px 1px rgba(255, 255, 255, 0.12), inset 0 -10px 24px rgba(0, 0, 0, 0.65), 0 14px 36px rgba(0, 0, 0, 0.6)',
+        'orb-on': 'inset 0 1px 2px rgba(255, 255, 255, 0.35), inset 0 -8px 20px rgba(255, 255, 255, 0.08), 0 0 42px rgba(255, 255, 255, 0.16), 0 12px 32px rgba(0, 0, 0, 0.55)'
       }
-    },
+    }
   },
-  plugins: [],
+  plugins: []
 }

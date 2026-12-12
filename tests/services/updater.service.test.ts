@@ -56,7 +56,8 @@ describe('UpdaterService GitHub Releases Manager', () => {
 
   it('should format friendly error message for network and timeout errors', () => {
     const timeoutMsg = updaterService.formatFriendlyError('net::ERR_CONNECTION_TIMED_OUT')
-    expect(timeoutMsg).toContain('Resident Shield')
+    expect(timeoutMsg).toContain('VPN')
+    expect(timeoutMsg).not.toContain('Resident Shield')
 
     const normalMsg = updaterService.formatFriendlyError('Some other error')
     expect(normalMsg).toBe('Some other error')

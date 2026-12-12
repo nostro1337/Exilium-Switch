@@ -2,19 +2,26 @@ import { ipcMain, dialog } from 'electron'
 import fs from 'node:fs'
 import { IPC_CHANNELS } from '../../shared/ipc-channels'
 import { LogService } from '../services/log.service'
-import { WindowManager } from '../core/window-manager'
+import type { IpcRuntimeDeps } from './types'
 
-export function registerLogsIpc(): void {
+export function registerLogsIpc(deps?: Partial<IpcRuntimeDeps>): void {
   const logService = LogService.getInstance()
 
   ipcMain.handle(IPC_CHANNELS.GET_RECENT_LOGS, () => {
     return logService.getRecentLogs()
   })
 
+  ipcMain.handle(IPC_CHANNELS.LOGS_CLEAR, () => {
+    logService.clearLogs()
+    return { success: true }
+  })
+
   ipcMain.handle(IPC_CHANNELS.EXPORT_LOGS, async () => {
     try {
-      const mainWindow = WindowManager.getInstance().getWindow()
-      if (!mainWindow) return { success: false, error: 'Окно приложения недоступно' }
+      const mainWindow = deps?.getMainWindow?.() ?? null
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { success: false, error: 'Окно приложения недоступно' }
+      }
 
       const dateStr = new Date().toISOString().slice(0, 10)
       const saveResult = await dialog.showSaveDialog(mainWindow, {

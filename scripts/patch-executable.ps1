@@ -1,14 +1,15 @@
-param(
+﻿param(
     [string]$TargetDir = "release/DevBuild/win-unpacked"
 )
 
-$rcedit = "C:\Users\User\AppData\Local\electron-builder\Cache\winCodeSign\178917387\rcedit-x64.exe"
+$rcedit = $null
 $exe = Join-Path $PSScriptRoot "..\$TargetDir\Exilium Switch.exe"
 $icon = Join-Path $PSScriptRoot "..\build\icon.ico"
 
-if (-not (Test-Path $rcedit)) {
-    # Search for rcedit anywhere in Cache
-    $found = Get-ChildItem -Path "$env:LOCALAPPDATA\electron-builder\Cache" -Filter "rcedit-x64.exe" -Recurse -File | Select-Object -First 1
+# Search for rcedit anywhere in electron-builder Cache
+$cachePath = Join-Path $env:LOCALAPPDATA "electron-builder\Cache"
+if (Test-Path $cachePath) {
+    $found = Get-ChildItem -Path $cachePath -Filter "rcedit-x64.exe" -Recurse -File | Select-Object -First 1
     if ($found) { $rcedit = $found.FullName }
 }
 
@@ -45,6 +46,11 @@ if ((Test-Path $rcedit) -and (Test-Path $exe)) {
         if ($LASTEXITCODE -eq 0) {
             $success = $true
             Write-Host "rcedit completed successfully on attempt $attempt."
+            try {
+                Add-Type -Namespace Win32Shell -Name Notify -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);' -ErrorAction SilentlyContinue
+                [Win32Shell.Notify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+                Write-Host "Windows Shell icon cache notified (SHCNE_ASSOCCHANGED)."
+            } catch {}
         } else {
             Write-Host "rcedit attempt $attempt failed with code $LASTEXITCODE. Retrying in 500ms..."
             Start-Sleep -Milliseconds 500

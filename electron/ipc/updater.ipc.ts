@@ -9,6 +9,10 @@ export function registerUpdaterIpc(): void {
     return app.getVersion()
   })
 
+  ipcMain.handle(IPC_CHANNELS.GET_RELEASE_NOTES, async () => {
+    return await updaterService.fetchReleaseNotes()
+  })
+
   ipcMain.handle(IPC_CHANNELS.CHECK_FOR_UPDATES, async () => {
     return await updaterService.checkForUpdates()
   })

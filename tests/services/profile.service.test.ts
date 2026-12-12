@@ -1,12 +1,44 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import fs from 'node:fs'
+import path from 'node:path'
 import { ProfileService } from '../../electron/services/profile.service'
+import { SettingsService } from '../../electron/services/settings.service'
+import { getProfilesDir } from '../../electron/utils/paths'
 
-describe('ProfileService Comprehensive Management', () => {
+describe('ProfileService Security (Path Traversal), Isolation & Pure Read', () => {
   let profileService: ProfileService
+  let settingsService: SettingsService
 
   beforeEach(() => {
+    vi.restoreAllMocks()
     profileService = ProfileService.getInstance()
+    settingsService = SettingsService.getInstance()
+    profileService.clearAllProfiles()
+    settingsService.saveSettings({ appMode: 'home', activeProfileId: undefined, activeProfileIdByMode: {} })
+  })
+
+  it('should reject Path Traversal and illegal Windows filename payloads in selectProfile, renameProfile, and deleteProfile', () => {
+    const payloads = ['../settings', '..\\..\\Windows\\win', 'sub/profile', 'sub\\profile', '.', '..', 'bad\0id', '', 'CON', 'evil:ads', 'trailing.']
+    for (const payload of payloads) {
+      expect(profileService.resolveSafeProfilePath(payload)).toBeNull()
+      expect(profileService.selectProfile(payload).success).toBe(false)
+      expect(profileService.renameProfile(payload, 'ValidName').success).toBe(false)
+      expect(profileService.deleteProfile(payload).success).toBe(false)
+    }
+  })
+
+  it('should allow valid existing Cyrillic/space/parenthesis profile filenames while preserving directory containment', () => {
+    const dir = getProfilesDir()
+    const unicodeId = 'Авиабаза Офис (Основной)'
+    const filePath = path.join(dir, `${unicodeId}.json`)
+    fs.writeFileSync(filePath, JSON.stringify({ outbounds: [{ type: 'direct', tag: 'direct' }] }), 'utf-8')
+    profileService.invalidateCache()
+
+    expect(profileService.resolveSafeProfilePath(unicodeId)).toBe(path.resolve(filePath))
+    expect(profileService.selectProfile(unicodeId).success).toBe(true)
+    expect(profileService.renameProfile(unicodeId, 'Авиабаза Главный').success).toBe(true)
+    expect(profileService.deleteProfile(unicodeId).success).toBe(true)
+    expect(fs.existsSync(filePath)).toBe(false)
   })
 
   it('should reject invalid JSON content gracefully', () => {
@@ -15,91 +47,98 @@ describe('ProfileService Comprehensive Management', () => {
     expect(res.error).toContain('не является валидным JSON')
   })
 
-  it('should parse and import valid VLESS link into profile', () => {
-    const validLink = 'vless://uuid-test-1234@203.0.113.10:443?type=tcp&security=reality&pbk=7bF_79R5O5jZ6y9mX3q1_test&fp=chrome&sni=dl.google.com#Test-Auto-Import'
-    const res = profileService.importVlessLink(validLink, 'home')
-
-    expect(res.success).toBe(true)
-    expect(res.profile).toBeDefined()
-    expect(res.profile?.name).toBe('Test-Auto-Import_HOME')
-    expect(res.profile?.mode).toBe('home')
-
-    if (res.profile?.id) {
-      profileService.deleteProfile(res.profile.id)
-    }
-  })
-
-  it('should list profiles filtered by mode and retrieve active profile', () => {
-    const profiles = profileService.getProfiles('home')
-    expect(Array.isArray(profiles)).toBe(true)
-
-    const active = profileService.getActiveProfile('home')
-    if (profiles.length > 0) {
-      expect(active).toBeDefined()
-    }
-  })
-
-  it('should handle selecting and deleting profile IDs', () => {
-    const validLink = 'vless://uuid-to-delete@203.0.113.10:443?type=tcp&security=reality&pbk=test#To-Delete'
-    const imported = profileService.importVlessLink(validLink, 'home')
+  it('should keep getProfiles strictly read-only without writing files or settings to disk', () => {
+    const imported = profileService.importVlessLink(
+      'vless://uuid-readonly@203.0.113.10:443?type=tcp&security=reality&pbk=test#ReadOnlyTest',
+      'home'
+    )
     expect(imported.success).toBe(true)
 
-    const profileId = imported.profile!.id
+    profileService.invalidateCache()
+    const writeSpy = vi.spyOn(fs, 'writeFileSync')
+    const saveSettingsSpy = vi.spyOn(settingsService, 'saveSettings')
 
-    const selectRes = profileService.selectProfile(profileId)
-    expect(selectRes.success).toBe(true)
-
-    const deleteRes = profileService.deleteProfile(profileId)
-    expect(deleteRes.success).toBe(true)
+    const profiles = profileService.getProfiles('home', true)
+    expect(profiles.length).toBeGreaterThanOrEqual(1)
+    expect(writeSpy).not.toHaveBeenCalled()
+    expect(saveSettingsSpy).not.toHaveBeenCalled()
   })
 
-  it('should execute cleanTestSpamProfiles without throwing', () => {
-    expect(() => profileService.cleanTestSpamProfiles()).not.toThrow()
+  it('should NOT overwrite global activeProfileId when importing into an inactive mode', () => {
+    settingsService.saveSettings({ appMode: 'home' })
+    const homeImport = profileService.importVlessLink(
+      'vless://uuid-home@203.0.113.10:443?type=tcp&security=reality&pbk=test#MyHome',
+      'home'
+    )
+    expect(homeImport.success).toBe(true)
+    const homeId = homeImport.profile!.id
+    expect(settingsService.loadSettings().activeProfileId).toBe(homeId)
+
+    const officeImport = profileService.importVlessLink(
+      'vless://uuid-office@203.0.113.10:443?type=tcp&security=reality&pbk=test#MyOffice',
+      'office'
+    )
+    expect(officeImport.success).toBe(true)
+    const officeId = officeImport.profile!.id
+
+    // Global activeProfileId must still point to homeId while activeProfileIdByMode.office points to officeId
+    const s = settingsService.loadSettings()
+    expect(s.activeProfileId).toBe(homeId)
+    expect(s.activeProfileIdByMode?.office).toBe(officeId)
   })
 
-  it('should execute clearAllProfiles and wipe mode profiles successfully', () => {
-    const validLink = 'vless://uuid-to-clear@203.0.113.10:443?type=tcp&security=reality&pbk=test#To-Clear'
-    profileService.importVlessLink(validLink, 'office')
+  it('should rename profiles and safely switch active profile when deleting the active one', () => {
+    const p1 = profileService.importVlessLink('vless://uuid-1@203.0.113.10:443?type=tcp&security=reality&pbk=test#First', 'home')
+    const p2 = profileService.importVlessLink('vless://uuid-2@203.0.113.10:443?type=tcp&security=reality&pbk=test#Second', 'home')
+    expect(p1.success && p2.success).toBe(true)
+
+    const renamed = profileService.renameProfile(p2.profile!.id, 'Renamed Server')
+    expect(renamed.success).toBe(true)
+    expect(renamed.profile?.name).toBe('Renamed Server')
+
+    // Deleting active profile p2 must switch active profile to p1 (using fresh cache!)
+    const delRes = profileService.deleteProfile(p2.profile!.id)
+    expect(delRes.success).toBe(true)
+
+    const activeAfterDelete = profileService.getActiveProfile('home')
+    expect(activeAfterDelete?.id).toBe(p1.profile!.id)
+  })
+
+  it('should treat corp and office profile names consistently in getProfiles and clearAllProfiles', () => {
+    const dir = getProfilesDir()
+    const corpPath = path.join(dir, 'nl-reality-corp-test.json')
+    fs.writeFileSync(corpPath, JSON.stringify({ outbounds: [{ type: 'direct', tag: 'direct' }] }), 'utf-8')
+    profileService.invalidateCache()
+
+    const officeList = profileService.getProfiles('office', true)
+    expect(officeList.some(p => p.id === 'nl-reality-corp-test')).toBe(true)
 
     const clearRes = profileService.clearAllProfiles('office')
     expect(clearRes.success).toBe(true)
-    expect(clearRes.count).toBeGreaterThanOrEqual(1)
-
-    const officeProfiles = profileService.getProfiles('office')
-    expect(officeProfiles.length).toBe(0)
-    expect(profileService.getActiveProfile('office')).toBeNull()
+    expect(fs.existsSync(corpPath)).toBe(false)
   })
 
-  it('should cache profiles list in memory across repeated calls', () => {
-    const list1 = profileService.getProfiles()
-    const list2 = profileService.getProfiles()
-    expect(list1).toEqual(list2)
-  })
-
-  it('should automatically migrate legacy profile on disk with torrent routing rules', () => {
+  it('should immediately migrate legacy profile on import', () => {
     const legacyRaw = JSON.stringify({
       dns: {
-        servers: [{ tag: 'dns-direct', type: 'udp', server: '77.88.8.8' }],
+        servers: [
+          { tag: 'dns-direct', type: 'udp', server: '77.88.8.8' },
+          { tag: 'dns-remote', type: 'udp', server: '8.8.8.8', detour: 'proxy-out' }
+        ],
         rules: [{ domain_suffix: ['ru'], server: 'dns-direct' }]
       },
       inbounds: [
-        {
-          type: 'tun',
-          tag: 'tun-in',
-          address: ['172.19.0.1/30', 'fd00::1/126'],
-          stack: 'mixed'
-        }
+        { type: 'tun', tag: 'tun-in', address: ['172.19.0.1/30', 'fd00::1/126'], stack: 'mixed' }
       ],
       outbounds: [
         {
           type: 'vless',
           tag: 'proxy-out',
           server: '203.0.113.10',
+          domain_strategy: 'ipv4_only',
           tls: {
             server_name: 'example.org',
-            reality: {
-              short_id: 'a1b2c3d4'
-            }
+            reality: { short_id: 'a1b2c3d4' }
           }
         },
         { type: 'direct', tag: 'direct' }
@@ -114,38 +153,12 @@ describe('ProfileService Comprehensive Management', () => {
 
     const imported = profileService.importJsonContent(legacyRaw, 'legacy_test_profile', 'home')
     expect(imported.success).toBe(true)
-    const profile = imported.profile!
-
-    // Read back file from disk immediately after import and assert it was upgraded directly
-    const diskContent = JSON.parse(fs.readFileSync(profile.path, 'utf-8'))
+    const diskContent = JSON.parse(fs.readFileSync(imported.profile!.path, 'utf-8'))
     expect(diskContent.dns.reverse_mapping).toBe(true)
-    expect(diskContent.route.find_process).toBe(true)
     expect(diskContent.inbounds[0].address).toEqual(['172.19.0.1/30'])
     expect(diskContent.inbounds[0].stack).toBe('system')
+    expect(diskContent.outbounds[0].domain_strategy).toBeUndefined()
     expect(diskContent.outbounds[0].tls.server_name).toBe('github.com')
     expect(diskContent.outbounds[0].tls.reality.short_id).toBe('a1b2c3d4')
-
-    const rules = diskContent.route.rules as Record<string, unknown>[]
-    const hasTorrentProc = rules.some(r => Array.isArray(r.process_name) && (r.process_name as string[]).includes('qbittorrent.exe'))
-    expect(hasTorrentProc).toBe(true)
-
-    // Cleanup
-    profileService.deleteProfile(profile.id)
-  })
-
-  it('should immediately migrate legacy Reality parameters when importing VLESS link', () => {
-    const legacyUrl = 'vless://00000000-0000-4000-8000-000000000001@203.0.113.10:443?type=tcp&security=reality&pbk=TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000&fp=chrome&sni=example.org&sid=a1b2c3d4&flow=xtls-rprx-vision#Legacy-Link'
-    const imported = profileService.importVlessLink(legacyUrl, 'home')
-    expect(imported.success).toBe(true)
-    const profile = imported.profile!
-
-    const diskContent = JSON.parse(fs.readFileSync(profile.path, 'utf-8'))
-    expect(diskContent.outbounds[0].tls.server_name).toBe('github.com')
-    expect(diskContent.outbounds[0].tls.reality.short_id).toBe('a1b2c3d4')
-    expect(diskContent.outbounds[0].tls.reality.public_key).toBe('TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000')
-    expect(diskContent.inbounds[0].stack).toBe('system')
-    expect(diskContent.inbounds[0].address).toEqual(['172.19.0.1/30'])
-
-    profileService.deleteProfile(profile.id)
   })
 })

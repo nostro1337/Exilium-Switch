@@ -2,75 +2,74 @@
 
 <div align="center">
 
-![Exilium Switch Banner](build/icon.png)
+<img src="build/icon.png" alt="Exilium Switch Icon" width="128" height="128" />
 
-**Personal Use VPN Controller & Windows Resident Shield**  
+**Windows VPN Controller & Privacy Protection Client**  
 *Built with Electron, React, TypeScript, Tailwind CSS, and sing-box Core*
 
-[![Release](https://img.shields.io/badge/Release-v1.3-6366f1.svg?style=flat-square)]()
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078d7.svg?style=flat-square)]()
-[![Core](https://img.shields.io/badge/Engine-sing--box%20v1.11+-10b981.svg?style=flat-square)]()
-[![License](https://img.shields.io/badge/License-MIT-gray.svg?style=flat-square)]()
+[![Release](https://img.shields.io/badge/Release-v2.0.0-18181b.svg?style=flat-square)]()
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-27272a.svg?style=flat-square)]()
+[![Core](https://img.shields.io/badge/Engine-sing--box%20v1.14.4-3f3f46.svg?style=flat-square)]()
+[![License](https://img.shields.io/badge/License-MIT-52525b.svg?style=flat-square)]()
 
 </div>
 
 ---
 
-## 🌟 Key Features
+## Key Features
 
-- 🛡️ **Amsterdam Resident Mode**: Automatic timezone masking to `W. Europe Standard Time` and complete Windows Geolocation service (`lfsvc`) lockdown.
-- 🔒 **Zero-Leak DNS & IPv6 Isolation**: Physical interface loopback stubs (`127.0.0.1`), Smart Multi-Homed Name Resolution (SMHNR) prevention, and strict IPv6 cable isolation while preserving local `::1` loopbacks.
-- ⚡ **sing-box TUN Architecture**: Direct kernel Wintun routing, split tunneling, and low-latency proxy forwarding.
-- 📊 **Real-time Latency Monitor**: Dual-sample low-jitter European ping telemetry.
-- 🎨 **Sleek Windows 11 Fluent UI**: Dark mode glassmorphism interface, custom glowing typography, real-time log console, and system tray integration.
-- 📂 **100% User Managed Profiles**: Dynamic JSON profile importing and switching without bundled credentials.
+- **Защита («Дом»)**: автоматическая синхронизация часового пояса под регион профиля, отключение геолокации Windows, защита от утечек DNS и IPv6 с гарантированным восстановлением настроек при отключении или сбое.
+- **Корпоративный режим («Офис»)**: доступ к локальной сети и корпоративным доменам напрямую без изменения системного часового пояса и адаптеров.
+- **Проверка сервисов**: встроенный виджет на главном экране проверяет доступность YouTube, Gemini, ChatGPT, Discord и определяет реальную страну выхода сразу после подключения.
+- **Диагностика устройства и авто-исправление**: комплексная проверка 12 параметров готовности Windows (права администратора, модули ядра, профиль, адаптер/DNS, системный прокси, синхронизация часов, часовой пояс, геолокация, конфликтующие процессы, брандмауэр, доступность сервера и тип сети) с безопасным исправлением проблем в один клик.
+- **Безопасное переключение**: диалог подтверждения переподключения при смене режима или профиля во время активного VPN, чистые названия профилей и импорт по ссылкам `vless://` / `hysteria2://` или из `.json`.
+- **Чистый журнал событий**: в интерфейсе отображаются только понятные события с фиксированным временем, а полный технический лог сессии сохраняется на диск с ротацией.
+- **Совместимость с Zapret**: автоматическая пауза Zapret на время работы VPN и восстановление после отключения.
+- **Проверка скорости и автообновление**: встроенный замер пинга/скорости, системные уведомления Windows с возможностью отключения в настройках, high-DPI меню трея и дифференциальные обновления.
 
 ---
 
-## 🚀 Getting Started
+## Getting Started
 
 ### Prerequisites
 
-- **Node.js** >= 18.0.0
+- **Node.js** >= 20.0.0
 - **Windows 10 / 11** (64-bit)
 
-### Installation
+### Development
 
-```bash
-# Clone the repository
+```powershell
 git clone https://github.com/nostro1337/Exilium-Switch.git
-
-# Navigate to project directory
 cd Exilium-Switch
-
-# Install dependencies
 npm install
-
-# Run in development mode
 npm run dev
 ```
 
-### Production Build
+### Verification & Builds
 
-```bash
-# Compile and build standalone portable executable
+```powershell
+# Run full test suite with coverage report
+npm run test:coverage
+
+# Type-check and compile Vite + Electron bundles
+npx tsc --noEmit
 npm run build
-npx electron-builder --win portable
-```
 
-The output executable will be created in `release/Exilium Switch.exe`.
+# Build unpacked DEV directory for local testing
+npm run build:dev
+```
 
 ---
 
-## 🛠️ Tech Stack
+## Tech Stack
 
-- **Desktop Framework**: Electron 34
-- **Frontend**: React 18, TypeScript, Tailwind CSS, Framer Motion, Lucide Icons
-- **Core Proxy Engine**: sing-box with Wintun driver
-- **Build System**: Vite 6, electron-builder
+- **Desktop Framework**: Electron 34 (`sandbox: true`, `contextIsolation: true`)
+- **Frontend**: React 19, TypeScript, Tailwind CSS, Framer Motion, Lucide Icons
+- **Core Proxy Engine**: sing-box v1.14.4 (`libcronet.dll`, Wintun)
+- **Build & Test System**: Vite 6, Vitest 4, electron-builder
 
 ---
 
 <div align="center">
-<sub>Designed & Developed with precision by <b>Nostro</b></sub>
+<sub>Designed & Developed by <b>Nostro</b></sub>
 </div>

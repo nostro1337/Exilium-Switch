@@ -1,7 +1,14 @@
 import { app } from 'electron'
+import crypto from 'node:crypto'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
+
+let cachedIconsResult: { icoPath: string; pngPath: string; appData: string } | null = null
+
+export function resetIconCache(): void {
+  cachedIconsResult = null
+}
 
 export function isDevBuild(): boolean {
   if (process.env.EXILIUM_DEV_BUILD === 'true') return true
@@ -23,7 +30,8 @@ export function getRealExePath(): string {
 
 export function getAppDataDir(): string {
   if (process.env.VITEST || process.env.NODE_ENV === 'test') {
-    const testDir = path.join(os.tmpdir(), 'ExiliumSwitch-Test')
+    const workerId = process.env.VITEST_WORKER_ID || process.env.VITEST_POOL_ID || String(process.pid)
+    const testDir = path.join(os.tmpdir(), `ExiliumSwitch-Test-${workerId}`)
     if (!fs.existsSync(testDir)) {
       fs.mkdirSync(testDir, { recursive: true })
     }
@@ -58,10 +66,58 @@ export function getProfilesDir(): string {
   return dir
 }
 
-export function ensureCachedIcons(): { icoPath: string; pngPath: string } {
+function isCachedIconStale(sourcePath: string, destPath: string, forceRefresh: boolean): boolean {
+  if (forceRefresh || !fs.existsSync(destPath)) return true
+  try {
+    const destStat = fs.statSync(destPath)
+    if (destStat.size <= 100) return true
+    const srcStat = fs.statSync(sourcePath)
+    if (srcStat.size !== destStat.size || srcStat.mtimeMs > destStat.mtimeMs) {
+      return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+function computeShortFileHash(filePath: string): string {
+  try {
+    const buf = fs.readFileSync(filePath)
+    return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8)
+  } catch {
+    return ''
+  }
+}
+
+function cleanupOldVersionedIcons(appData: string, ext: '.ico' | '.png', keepFilename: string): void {
+  try {
+    const entries = fs.readdirSync(appData)
+    for (const entry of entries) {
+      if (entry === keepFilename) continue
+      if (entry.startsWith('app_icon') && entry.endsWith(ext)) {
+        try {
+          fs.unlinkSync(path.join(appData, entry))
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+export function ensureCachedIcons(forceRefresh = false): { icoPath: string; pngPath: string } {
   const appData = getAppDataDir()
-  const icoPath = path.join(appData, 'app_icon.ico')
-  const pngPath = path.join(appData, 'app_icon.png')
+  let icoPath = path.join(appData, 'app_icon.ico')
+  let pngPath = path.join(appData, 'app_icon.png')
+
+  if (
+    !forceRefresh &&
+    cachedIconsResult &&
+    cachedIconsResult.appData === appData &&
+    fs.existsSync(cachedIconsResult.icoPath) &&
+    fs.existsSync(cachedIconsResult.pngPath)
+  ) {
+    return { icoPath: cachedIconsResult.icoPath, pngPath: cachedIconsResult.pngPath }
+  }
 
   try {
     const appPath = (app && typeof app.getAppPath === 'function') ? app.getAppPath() : process.cwd()
@@ -70,20 +126,23 @@ export function ensureCachedIcons(): { icoPath: string; pngPath: string } {
     const icoCandidates = [
       path.join(resPath, 'icon.ico'),
       path.join(resPath, 'assets', 'icons', 'ExiliumSwitchIcon.ico'),
-      path.join(resPath, 'assets', 'icons', 'ExiliumAppIcon.ico'),
       path.join(resPath, 'build', 'icon.ico'),
       path.join(appPath, 'build', 'icon.ico'),
       path.join(appPath, 'assets', 'icons', 'ExiliumSwitchIcon.ico'),
-      path.join(appPath, 'assets', 'icons', 'ExiliumAppIcon.ico'),
       path.resolve('build', 'icon.ico'),
-      path.resolve('assets', 'icons', 'ExiliumSwitchIcon.ico'),
-      path.resolve('assets', 'icons', 'ExiliumAppIcon.ico')
+      path.resolve('assets', 'icons', 'ExiliumSwitchIcon.ico')
     ]
 
     for (const candidate of icoCandidates) {
       try {
         if (fs.existsSync(candidate) && fs.statSync(candidate).size > 100) {
-          fs.copyFileSync(candidate, icoPath)
+          const hash = computeShortFileHash(candidate)
+          const versionedName = hash ? `app_icon_${hash}.ico` : 'app_icon.ico'
+          icoPath = path.join(appData, versionedName)
+          if (isCachedIconStale(candidate, icoPath, forceRefresh)) {
+            fs.copyFileSync(candidate, icoPath)
+          }
+          cleanupOldVersionedIcons(appData, '.ico', versionedName)
           break
         }
       } catch {}
@@ -91,22 +150,30 @@ export function ensureCachedIcons(): { icoPath: string; pngPath: string } {
 
     const pngCandidates = [
       path.join(resPath, 'icon.png'),
-      path.join(resPath, 'assets', 'icons', 'ExiliumAppIcon.png'),
       path.join(resPath, 'build', 'icon.png'),
       path.join(appPath, 'build', 'icon.png'),
-      path.join(appPath, 'public', 'ExiliumAppIcon.png'),
-      path.join(appPath, 'dist', 'assets', 'ExiliumAppIcon.png'),
+      path.join(appPath, 'public', 'ExiliumIcon.png'),
       path.resolve('build', 'icon.png'),
-      path.resolve('public', 'ExiliumAppIcon.png')
+      path.resolve('public', 'ExiliumIcon.png')
     ]
 
     for (const candidate of pngCandidates) {
       try {
         if (fs.existsSync(candidate) && fs.statSync(candidate).size > 100) {
-          fs.copyFileSync(candidate, pngPath)
+          const hash = computeShortFileHash(candidate)
+          const versionedName = hash ? `app_icon_${hash}.png` : 'app_icon.png'
+          pngPath = path.join(appData, versionedName)
+          if (isCachedIconStale(candidate, pngPath, forceRefresh)) {
+            fs.copyFileSync(candidate, pngPath)
+          }
+          cleanupOldVersionedIcons(appData, '.png', versionedName)
           break
         }
       } catch {}
+    }
+
+    if (fs.existsSync(icoPath) && fs.existsSync(pngPath)) {
+      cachedIconsResult = { icoPath, pngPath, appData }
     }
   } catch (err) {
     console.error('ensureCachedIcons error:', err)

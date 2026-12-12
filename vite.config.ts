@@ -23,7 +23,6 @@ export default defineConfig({
           },
         },
       },
-      renderer: {},
     }),
   ],
   resolve: {
