@@ -38,7 +38,7 @@ def extract_changelog_section(version: str) -> str:
 pkg_path = os.path.join(ROOT_DIR, "package.json")
 with open(pkg_path, "r", encoding="utf-8") as f:
     pkg_data = json.load(f)
-version = pkg_data.get("version", "2.0.0")
+version = pkg_data.get("version", "2.0.1")
 
 print(f"=== Подготовка релиза Exilium Switch v{version} ===")
 

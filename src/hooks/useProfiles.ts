@@ -5,15 +5,22 @@ export function useProfiles(mode: AppMode) {
   const [profiles, setProfiles] = useState<ConfigProfile[]>([])
   const [loading, setLoading] = useState(false)
   const requestSeqRef = useRef(0)
+  const latestModeRef = useRef<AppMode>(mode)
+  latestModeRef.current = mode
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (overrideMode?: AppMode) => {
+    const targetMode: AppMode = overrideMode ?? latestModeRef.current
     const reqId = ++requestSeqRef.current
     setLoading(true)
     try {
-      const list = await window.electronAPI?.getProfiles?.(mode)
-      // B1 race guard: ignore stale responses if mode changed while awaiting IPC
-      if (reqId === requestSeqRef.current && Array.isArray(list)) {
-        setProfiles(list)
+      const list = await window.electronAPI?.getProfiles?.(targetMode)
+      // Strict B1 race guard: response must match BOTH the latest request sequence AND the active mode
+      if (
+        reqId === requestSeqRef.current &&
+        targetMode === latestModeRef.current &&
+        Array.isArray(list)
+      ) {
+        setProfiles(list.filter((p) => !p.mode || p.mode === targetMode))
       }
     } catch {
       // Keep previous list on transient error
@@ -22,17 +29,19 @@ export function useProfiles(mode: AppMode) {
         setLoading(false)
       }
     }
-  }, [mode])
+  }, [])
 
   useEffect(() => {
-    void reload()
+    // Drop any previous-mode profiles immediately on mode change before async fetch settles
+    setProfiles((prev) => prev.filter((p) => !p.mode || p.mode === mode))
+    void reload(mode)
     const unsubscribe = window.electronAPI?.onProfilesChange?.(() => {
-      void reload()
+      void reload(latestModeRef.current)
     })
     return () => {
       unsubscribe?.()
     }
-  }, [reload])
+  }, [mode, reload])
 
   const selectProfile = useCallback(
     async (profileId: string) => {

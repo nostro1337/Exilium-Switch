@@ -88,7 +88,7 @@ function AppShell() {
   const handleSwitchMode = useCallback(
     async (mode: AppMode) => {
       const res = await setMode(mode)
-      await reloadProfiles()
+      await reloadProfiles(mode)
       reloadSettings()
       return res
     },
