@@ -231,4 +231,76 @@ describe('App Shell, Navigation, UpdateDialog & DiagnosisDialog', () => {
       expect(mockApi.setAppMode).toHaveBeenCalledWith('office')
     })
   })
+
+  it('switches from Home to Office when VPN is OFF without showing Home profiles under Office or "Переключение..." (v2.0.1 e2e regression)', async () => {
+    let activeMode: 'home' | 'office' = 'home'
+    let statusCb: ((s: Record<string, unknown>) => void) | null = null
+    let profilesCb: (() => void) | null = null
+
+    const homeList = [
+      { id: 'h1', name: '💻 ПК • Основной (Тотальная маскировка)', filename: 'h1.json', path: '/h1', createdAt: 4, isActive: true, mode: 'home' },
+      { id: 'h2', name: '🇺🇸 ПК • США (Домашний ISP)', filename: 'h2.json', path: '/h2', createdAt: 3, isActive: false, mode: 'home' }
+    ]
+    const officeList = [
+      { id: 'o1', name: '🏢 ПК • Работа (Пробитие DPI)', filename: 'o1.json', path: '/o1', createdAt: 5, isActive: true, mode: 'office' }
+    ]
+
+    mockApi.getStatus.mockImplementation(async () => ({
+      isRunning: false,
+      currentZone: 'Tomsk Standard Time',
+      lfsvcStatus: 'Stopped',
+      uptimeSeconds: 0,
+      activeProfileId: activeMode === 'office' ? 'o1' : 'h1',
+      activeProfileName: activeMode === 'office' ? officeList[0].name : homeList[0].name,
+      appMode: activeMode
+    }))
+    mockApi.onStatusChange.mockImplementation((cb: (s: Record<string, unknown>) => void) => {
+      statusCb = cb
+      return () => { statusCb = null }
+    })
+    mockApi.onProfilesChange.mockImplementation((cb: () => void) => {
+      profilesCb = cb
+      return () => { profilesCb = null }
+    })
+    mockApi.getProfiles.mockImplementation(async (mode?: string) => (mode === 'office' ? officeList : homeList))
+    mockApi.setAppMode.mockImplementation(async (mode: 'home' | 'office') => {
+      activeMode = mode
+      statusCb?.({
+        isRunning: false,
+        currentZone: 'Tomsk Standard Time',
+        lfsvcStatus: 'Stopped',
+        uptimeSeconds: 0,
+        activeProfileId: 'o1',
+        activeProfileName: officeList[0].name,
+        appMode: 'office'
+      })
+      profilesCb?.()
+      return { success: true, mode }
+    })
+
+    render(<App />)
+
+    await waitFor(() => {
+      expect(screen.getByText('Основной')).toBeTruthy()
+    })
+
+    // Click "Офис" while VPN is OFF
+    fireEvent.click(screen.getByRole('tab', { name: 'Офис' }))
+
+    // Orb MUST remain "Отключён", NEVER "Переключение..."
+    expect(screen.getByTestId('orb-status-label').textContent).toBe('Отключён')
+    expect(screen.queryByTestId('orb-busy-spinner')).toBeNull()
+
+    await waitFor(() => {
+      expect(screen.getByText('Работа')).toBeTruthy()
+    })
+
+    // Open Quick Profile dropdown — MUST show ONLY Office profile ("Работа"), NEVER Home profiles
+    fireEvent.click(screen.getByRole('button', { name: 'Быстрый выбор профиля' }))
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /Работа/i })).toBeTruthy()
+    })
+    expect(screen.queryByRole('option', { name: /Основной/i })).toBeNull()
+    expect(screen.queryByRole('option', { name: /США/i })).toBeNull()
+  })
 })

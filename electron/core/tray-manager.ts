@@ -246,7 +246,7 @@ export class TrayManager {
     if (!this.tray) return
 
     const isDev = isDevBuild()
-    const version = (app && typeof app.getVersion === 'function') ? app.getVersion() : '2.0.0'
+    const version = (app && typeof app.getVersion === 'function') ? app.getVersion() : '2.0.1'
     const devLabel = isDev ? ' [DEV BUILD]' : ''
     const settings = SettingsService.getInstance().loadSettings()
     const currentMode: AppMode = settings.appMode === 'office' ? 'office' : 'home'

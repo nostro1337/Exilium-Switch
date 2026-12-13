@@ -227,4 +227,41 @@ describe('HomeView (Fluent Dark Monochrome)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Остановить проверку скорости' }))
     expect(onCancelSpeedtest).toHaveBeenCalledTimes(1)
   })
+
+  it('never shows spinning Power Orb or "Переключение..." when switching mode while VPN is OFF (v2.0.1 regression)', () => {
+    renderHome({
+      status: { ...baseStatus, isRunning: false },
+      isSwitchingMode: true,
+      isToggling: false
+    })
+
+    expect(screen.getByTestId('orb-status-label').textContent).toBe('Отключён')
+    expect(screen.queryByTestId('orb-busy-spinner')).toBeNull()
+  })
+
+  it('filters out profiles from other modes in quick-switcher dropdown (v2.0.1 regression)', () => {
+    const mixedProfiles: ConfigProfile[] = [
+      ...baseProfiles,
+      {
+        id: 'office-1',
+        name: '🏢 ПК • Работа (Пробитие DPI)',
+        filename: 'office-1.json',
+        path: '/tmp/office-1.json',
+        createdAt: 2000,
+        isActive: true,
+        mode: 'office',
+        protocol: 'vless'
+      }
+    ]
+    renderHome({
+      currentMode: 'office',
+      status: { ...baseStatus, appMode: 'office', activeProfileName: '🏢 ПК • Работа (Пробитие DPI)' },
+      profiles: mixedProfiles
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Быстрый выбор профиля' }))
+    expect(screen.getByRole('option', { name: /Работа/i })).toBeTruthy()
+    expect(screen.queryByRole('option', { name: /Основной/i })).toBeNull()
+    expect(screen.queryByRole('option', { name: /США/i })).toBeNull()
+  })
 })

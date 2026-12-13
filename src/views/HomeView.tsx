@@ -149,15 +149,20 @@ export function HomeView({
     }
   }, [profileMenuOpen])
 
+  const modeProfiles = useMemo(
+    () => profiles.filter((p) => !p.mode || p.mode === currentMode),
+    [profiles, currentMode]
+  )
+
   const activeProfile = useMemo(() => {
     if (status.activeProfileId) {
-      const byId = profiles.find((p) => p.id === status.activeProfileId)
+      const byId = modeProfiles.find((p) => p.id === status.activeProfileId)
       if (byId) return byId
     }
-    return profiles.find((p) => p.isActive) || profiles[0] || null
-  }, [profiles, status.activeProfileId])
+    return modeProfiles.find((p) => p.isActive) || modeProfiles[0] || null
+  }, [modeProfiles, status.activeProfileId])
 
-  const rawProfileName = activeProfile?.name || status.activeProfileName || ''
+  const rawProfileName = activeProfile?.name || (status.appMode === currentMode ? status.activeProfileName : '') || ''
   const profileDisplay = useMemo(
     () =>
       activeProfile
@@ -215,18 +220,21 @@ export function HomeView({
   }, [currentMode, status.isRunning, status.currentZone, status.lfsvcStatus, expectedFakeZone, settings.realZone])
 
   const isBusy = isToggling || isSwitchingMode || Boolean(selectingProfileId)
+  // Power Orb only enters busy/reconnecting animation when toggling OR switching mode/profile WHILE VPN is active
+  const isOrbBusy = isToggling || (status.isRunning && (isSwitchingMode || Boolean(selectingProfileId)))
 
-  const orbStatusLabel = isSwitchingMode
-    ? 'Переключение...'
-    : isToggling
-      ? status.isRunning
-        ? 'Отключение...'
-        : 'Подключение...'
-      : status.isRunning
-        ? 'Защищён'
-        : 'Отключён'
+  const orbStatusLabel =
+    status.isRunning && isSwitchingMode
+      ? 'Переключение...'
+      : isToggling
+        ? status.isRunning
+          ? 'Отключение...'
+          : 'Подключение...'
+        : status.isRunning
+          ? 'Защищён'
+          : 'Отключён'
 
-  const orbGemTone: GemTone = isBusy
+  const orbGemTone: GemTone = isOrbBusy
     ? 'amber'
     : status.isRunning
       ? 'emerald'
@@ -405,11 +413,11 @@ export function HomeView({
                     <span className="text-[10.5px] font-medium uppercase tracking-wider text-zinc-400">
                       Профили · {currentMode === 'office' ? 'Офис' : 'Дом'}
                     </span>
-                    <span className="text-[10.5px] font-mono text-zinc-500">{profiles.length}</span>
+                    <span className="text-[10.5px] font-mono text-zinc-500">{modeProfiles.length}</span>
                   </div>
 
                   <div role="listbox" className="max-h-48 overflow-y-auto p-1.5 space-y-0.5">
-                    {profiles.length === 0 ? (
+                    {modeProfiles.length === 0 ? (
                       <div className="px-3 py-4 text-center">
                         <p className="text-xs text-zinc-400">Нет профилей для этого режима</p>
                         <GlassButton
@@ -425,7 +433,7 @@ export function HomeView({
                         </GlassButton>
                       </div>
                     ) : (
-                      profiles.map((p) => {
+                      modeProfiles.map((p) => {
                         const isSelecting = selectingProfileId === p.id
                         const formatted = formatProfileDisplay(p)
                         return (
@@ -496,7 +504,7 @@ export function HomeView({
               initial={{ scale: 1, opacity: 0.06 }}
               animate={{
                 scale: status.isRunning ? [1, 1.06, 1] : 1,
-                opacity: status.isRunning ? [0.22, 0.42, 0.22] : isBusy ? 0.28 : 0.06
+                opacity: status.isRunning ? [0.22, 0.42, 0.22] : isOrbBusy ? 0.28 : 0.06
               }}
               transition={{
                 duration: status.isRunning ? 3.6 : 0.4,
@@ -512,9 +520,9 @@ export function HomeView({
               type="button"
               aria-label={status.isRunning ? 'Отключить VPN' : 'Включить VPN'}
               aria-pressed={status.isRunning}
-              disabled={isBusy}
-              whileHover={{ scale: isBusy ? 1 : 1.028 }}
-              whileTap={{ scale: isBusy ? 1 : 0.965 }}
+              disabled={isOrbBusy}
+              whileHover={{ scale: isOrbBusy ? 1 : 1.028 }}
+              whileTap={{ scale: isOrbBusy ? 1 : 0.965 }}
               onClick={() => void handleToggleClick()}
               className={cn(
                 'relative w-[134px] h-[134px] min-[820px]:w-[148px] min-[820px]:h-[148px] rounded-full flex items-center justify-center transition-all duration-300',
@@ -528,10 +536,11 @@ export function HomeView({
               {/* Inner glass rim */}
               <span className="absolute inset-[6px] rounded-full border border-white/[0.08] pointer-events-none" />
 
-              {/* Subtle sweeping rim arc while connecting/switching */}
-              {isBusy && (
+              {/* Subtle sweeping rim arc while connecting/switching active tunnel */}
+              {isOrbBusy && (
                 <svg
                   aria-hidden="true"
+                  data-testid="orb-busy-spinner"
                   viewBox="0 0 120 120"
                   className="absolute inset-[3px] w-[calc(100%-6px)] h-[calc(100%-6px)] animate-spin pointer-events-none"
                   style={{ animationDuration: '1.15s' }}
@@ -552,7 +561,7 @@ export function HomeView({
               <Power
                 className={cn(
                   'w-11 h-11 min-[820px]:w-12 min-[820px]:h-12 transition-all duration-300',
-                  isBusy
+                  isOrbBusy
                     ? 'text-zinc-300 opacity-70 scale-95'
                     : status.isRunning
                       ? 'text-white drop-shadow-[0_0_14px_rgba(255,255,255,0.55)]'
@@ -563,14 +572,14 @@ export function HomeView({
             </motion.button>
           </div>
 
-          {/* Clean Monochrome Status Capsule (replaces oversized orb label & generic hint) */}
+          {/* Clean Monochrome Status Capsule */}
           <div className="mt-3.5 h-7 flex items-center justify-center">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/[0.045] border border-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
-              <GemDot tone={orbGemTone} size="xs" pulse={isBusy} />
-              <span className="text-[11.5px] font-medium tracking-tight text-zinc-200">
+              <GemDot tone={orbGemTone} size="xs" pulse={isOrbBusy} />
+              <span data-testid="orb-status-label" className="text-[11.5px] font-medium tracking-tight text-zinc-200">
                 {orbStatusLabel}
               </span>
-              {status.isRunning && !isBusy && (
+              {status.isRunning && !isOrbBusy && (
                 <>
                   <span className="text-zinc-600">·</span>
                   <span
