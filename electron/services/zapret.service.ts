@@ -4,7 +4,6 @@ import { SettingsService } from './settings.service'
 import { updateResidentState } from './resident-state'
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
 
 const ALLOWED_ZAPRET_SCRIPT_PATTERNS = [
   /^general(?:\s*\([^\\/:*?"<>|]+\))?\.(?:bat|cmd)$/i,
@@ -47,6 +46,8 @@ export class ZapretService {
   private wasRunningBeforeVpn = false
   private wasServiceBeforeVpn = false
   private detectedScriptPath: string | null = null
+  private verifyPollAttempts = 10
+  private verifyPollIntervalMs = 350
 
   private constructor() {}
 
@@ -185,7 +186,39 @@ export class ZapretService {
   }
 
   /**
-   * Inspect running process tree to find the exact validated .bat or .cmd file that launched winws.exe or goodbyedpi.exe
+   * Extract and validate a Zapret script path from the running winws/winws2 console window title
+   * (Zapret scripts launch via `start "zapret: %~n0" /min "%BIN%winws2.exe" ...`).
+   */
+  private extractScriptFromWindowTitle(title: string, exePath: string | null): string | null {
+    const match = title.trim().match(/^zapret:\s*(.+)$/i)
+    if (!match || !exePath) return null
+
+    const rawName = match[1].trim().replace(/^["']|["']$/g, '')
+    if (!rawName) return null
+
+    const binDir = path.dirname(exePath)
+    const rootDir = path.dirname(binDir)
+    const fileCandidates = /\.(?:bat|cmd)$/i.test(rawName)
+      ? [rawName]
+      : [`${rawName}.bat`, `${rawName}.cmd`]
+
+    for (const dir of [rootDir, binDir]) {
+      for (const file of fileCandidates) {
+        const validated = this.validateZapretScriptPath(path.join(dir, file))
+        if (validated) return validated
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Inspect running process tree to find the exact validated .bat or .cmd file that launched winws2/winws/goodbyedpi.
+   * Priority:
+   * 1. Parent cmd.exe command line (if still alive)
+   * 2. Process MainWindowTitle (`zapret: general (ALT14)` -> exact script name)
+   * 3. User-configured script in settings (preserved over directory guessing)
+   * 4. Validated script scan in exe directory
    */
   public async detectRunningZapretCommand(): Promise<string | null> {
     try {
@@ -202,6 +235,12 @@ export class ZapretService {
           if ($p.ExecutablePath) {
             Write-Output "EXE_PATH:$($p.ExecutablePath)"
           }
+          try {
+            $gp = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if ($gp -and $gp.MainWindowTitle) {
+              Write-Output "WIN_TITLE:$($gp.MainWindowTitle)"
+            }
+          } catch {}
         }
         `,
         3500
@@ -210,6 +249,7 @@ export class ZapretService {
       if (stdout) {
         let parentCmd: string | null = null
         let exePath: string | null = null
+        let winTitle: string | null = null
 
         const lines = stdout.split(/\r?\n/).map(l => l.trim())
         for (const line of lines) {
@@ -217,6 +257,8 @@ export class ZapretService {
             parentCmd = line.slice('PARENT_CMD:'.length).trim()
           } else if (line.startsWith('EXE_PATH:')) {
             exePath = line.slice('EXE_PATH:'.length).trim()
+          } else if (line.startsWith('WIN_TITLE:')) {
+            winTitle = line.slice('WIN_TITLE:'.length).trim()
           }
         }
 
@@ -224,6 +266,15 @@ export class ZapretService {
           const resolved = this.extractScriptFromCommandLine(parentCmd, exePath)
           if (resolved) return resolved
         }
+
+        if (winTitle) {
+          const resolvedFromTitle = this.extractScriptFromWindowTitle(winTitle, exePath)
+          if (resolvedFromTitle) return resolvedFromTitle
+        }
+
+        // Preserve user's explicitly configured script if valid before falling back to directory guessing
+        const configured = this.validateZapretScriptPath(SettingsService.getInstance().loadSettings().zapretScriptPath)
+        if (configured) return configured
 
         if (exePath && fs.existsSync(exePath)) {
           const binDir = path.dirname(exePath)
@@ -391,16 +442,35 @@ export class ZapretService {
     const payloadB64 = Buffer.from(JSON.stringify({ dir: scriptDir, file: scriptName }), 'utf8').toString('base64')
     const psScript = `
       $ProgressPreference = 'SilentlyContinue'
+      $env:NO_UPDATE_CHECK = '1'
       $cfg = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${payloadB64}')) | ConvertFrom-Json
       $fullPath = Join-Path $cfg.dir $cfg.file
-      Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden
+      Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden -ErrorAction Stop
     `
     return encodePowerShellCommand(psScript)
   }
 
   /**
-   * Resume zapret safely when VPN is disconnected (uses -EncodedCommand with JSON payload and direct -FilePath
-   * so filenames containing spaces and parentheses like "general (ALT11).bat" execute reliably with zero injection risk).
+   * Poll briefly until winws2.exe / winws.exe / goodbyedpi.exe or the zapret service is confirmed alive.
+   */
+  private async waitForZapretStart(checkServiceOnly = false): Promise<boolean> {
+    for (let attempt = 0; attempt < this.verifyPollAttempts; attempt++) {
+      if (this.verifyPollIntervalMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, this.verifyPollIntervalMs))
+      }
+      const running = checkServiceOnly
+        ? await this.isZapretServiceRunning()
+        : await this.isZapretRunning()
+      if (running) return true
+    }
+    return false
+  }
+
+  /**
+   * Resume zapret safely when VPN is disconnected.
+   * Uses non-detached execFileAsync('powershell.exe', ..., { windowsHide: true }) because Node's `detached: true`
+   * passes DETACHED_PROCESS on Windows, which causes PowerShell 5.1 ConsoleHost to exit immediately with code 0
+   * without running -EncodedCommand. Start-Process itself already spawns the batch script & winws2.exe detached.
    */
   public async resumeZapretIfPaused(): Promise<boolean> {
     const settingsService = SettingsService.getInstance()
@@ -424,8 +494,13 @@ export class ZapretService {
     if (wasService) {
       try {
         await execFileAsync('sc.exe', ['start', 'zapret'], { timeout: 5000 })
-        logService.addLog('Служба Zapret возобновлена.', 'success', 'system')
-        return true
+        const started = await this.waitForZapretStart(true)
+        if (started) {
+          logService.addLog('Служба Zapret возобновлена.', 'success', 'system')
+          return true
+        }
+        logService.addLog('Команда запуска службы Zapret выполнена, но служба не перешла в состояние RUNNING.', 'warn', 'system')
+        return false
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
         logService.addLog(`Не удалось возобновить службу Zapret: ${msg}`, 'warn', 'system')
@@ -439,27 +514,41 @@ export class ZapretService {
       return false
     }
 
-    logService.writeTechnicalLog(`Resuming Zapret (${path.basename(scriptPath)})...`, 'info', 'system')
+    const scriptName = path.basename(scriptPath)
+    logService.writeTechnicalLog(`Resuming Zapret (${scriptName}) from ${scriptPath}...`, 'info', 'system')
 
     try {
       const encoded = this.buildLaunchZapretEncodedCommand(scriptPath)
-      const child = spawn('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-EncodedCommand',
-        encoded
-      ], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true
-      })
-      child.unref()
+      const { stderr } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        { timeout: 8000, windowsHide: true }
+      )
+      if (stderr && stderr.trim()) {
+        logService.writeTechnicalLog(`Zapret launcher stderr: ${stderr.trim()}`, 'warn', 'system')
+      }
 
-      logService.addLog('Работа Zapret возобновлена.', 'success', 'system')
-      return true
+      const verified = await this.waitForZapretStart(false)
+      if (verified) {
+        logService.addLog(`Работа Zapret возобновлена (${scriptName}).`, 'success', 'system')
+        return true
+      }
+
+      logService.writeTechnicalLog(
+        `Zapret script "${scriptPath}" was launched, but no winws2/winws/goodbyedpi process was detected after verification window.`,
+        'warn',
+        'system'
+      )
+      logService.addLog(
+        `Не удалось подтвердить запуск Zapret (${scriptName}). Проверьте скрипт в настройках.`,
+        'warn',
+        'system'
+      )
+      return false
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      logService.addLog(`Не удалось перезапустить zapret: ${msg}`, 'warn', 'system')
+      logService.writeTechnicalLog(`Failed to resume Zapret (${scriptPath}): ${msg}`, 'error', 'system')
+      logService.addLog(`Не удалось перезапустить Zapret (${scriptName}): ${msg}`, 'warn', 'system')
       return false
     }
   }
@@ -494,7 +583,7 @@ export class ZapretService {
         execFileSyncSafe(
           'powershell.exe',
           ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-          3000,
+          4000,
           scriptDir
         )
       }
