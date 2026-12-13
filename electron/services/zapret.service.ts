@@ -1,9 +1,10 @@
-import { execFileAsync, execFileSyncSafe, encodePowerShellCommand, runPowerShell } from '../utils/exec'
+import { execFileAsync, execFileSyncSafe, runPowerShell } from '../utils/exec'
 import { LogService } from './log.service'
 import { SettingsService } from './settings.service'
 import { updateResidentState } from './resident-state'
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
 
 const ALLOWED_ZAPRET_SCRIPT_PATTERNS = [
   /^general(?:\s*\([^\\/:*?"<>|]+\))?\.(?:bat|cmd)$/i,
@@ -46,8 +47,9 @@ export class ZapretService {
   private wasRunningBeforeVpn = false
   private wasServiceBeforeVpn = false
   private detectedScriptPath: string | null = null
-  private verifyPollAttempts = 10
-  private verifyPollIntervalMs = 350
+  private verifyPollAttempts = 6
+  private verifyPollIntervalMs = 250
+  private batchExitTimeoutMs = 5000
 
   private constructor() {}
 
@@ -100,6 +102,7 @@ export class ZapretService {
     try {
       if (!scriptPath || typeof scriptPath !== 'string') return null
       const resolved = path.resolve(scriptPath.trim())
+      if (/["%\r\n]/.test(resolved)) return null
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null
 
       const filename = path.basename(resolved)
@@ -128,17 +131,13 @@ export class ZapretService {
 
   /**
    * Check if winws2.exe (Zapret 2.0.0), winws.exe (Zapret 1.x), goodbyedpi.exe,
-   * or the Windows "zapret" service is actively running.
+   * or the Windows "zapret" service is actively running (single-pass tasklist for low latency).
    */
   public async isZapretRunning(): Promise<boolean> {
     try {
-      for (const procName of ['winws2.exe', 'winws.exe', 'goodbyedpi.exe']) {
-        const { stdout } = await execFileAsync('tasklist.exe', [
-          '/FI', `IMAGENAME eq ${procName}`,
-          '/FO', 'CSV',
-          '/NH'
-        ], { timeout: 3000 })
-        if (stdout.toLowerCase().includes(procName)) return true
+      const { stdout } = await execFileAsync('tasklist.exe', ['/FO', 'CSV', '/NH'], { timeout: 3000 })
+      if (/"(?:winws2|winws|goodbyedpi)\.exe"/i.test(stdout)) {
+        return true
       }
 
       return await this.isZapretServiceRunning()
@@ -413,11 +412,11 @@ export class ZapretService {
       } catch {}
     }
 
-    for (const procName of ['winws2.exe', 'winws.exe', 'goodbyedpi.exe']) {
-      try {
-        await execFileAsync('taskkill.exe', ['/F', '/IM', procName, '/T'], { timeout: 2000 })
-      } catch {}
-    }
+    await Promise.allSettled(
+      ['winws2.exe', 'winws.exe', 'goodbyedpi.exe'].map(procName =>
+        execFileAsync('taskkill.exe', ['/F', '/IM', procName, '/T'], { timeout: 2000 })
+      )
+    )
 
     try {
       await runPowerShell(
@@ -436,26 +435,61 @@ export class ZapretService {
     return true
   }
 
-  private buildLaunchZapretEncodedCommand(scriptPath: string): string {
+  /**
+   * Execute a validated Zapret .bat/.cmd script natively via Windows cmd.exe (`/d /s /c ""path""`).
+   * Why native cmd.exe instead of PowerShell Start-Process:
+   * - Zero .NET/PowerShell startup overhead (~300ms vs 1.5–9s) and zero AMSI/Defender Base64 stalls.
+   * - `stdio: 'ignore'` prevents pipe handle inheritance hangs when winws2.exe stays alive.
+   * - `windowsVerbatimArguments: true` preserves exact `""path""` quoting per `cmd /s /c` specification,
+   *   handling spaces and parentheses like `general (ALT11).bat` cleanly.
+   * - `NO_UPDATE_CHECK=1` prevents Zapret 2.0.0's `service.bat check_updates` from delaying launch.
+   */
+  private launchZapretBatchAsync(scriptPath: string): Promise<{ exitCode: number | null; timedOut: boolean }> {
     const scriptDir = path.dirname(scriptPath)
-    const scriptName = path.basename(scriptPath)
-    const payloadB64 = Buffer.from(JSON.stringify({ dir: scriptDir, file: scriptName }), 'utf8').toString('base64')
-    const psScript = `
-      $ProgressPreference = 'SilentlyContinue'
-      $env:NO_UPDATE_CHECK = '1'
-      $cfg = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${payloadB64}')) | ConvertFrom-Json
-      $fullPath = Join-Path $cfg.dir $cfg.file
-      Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden -ErrorAction Stop
-    `
-    return encodePowerShellCommand(psScript)
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const child = spawn('cmd.exe', ['/d', '/s', '/c', `""${scriptPath}""`], {
+        cwd: scriptDir,
+        env: { ...process.env, NO_UPDATE_CHECK: '1' },
+        stdio: 'ignore',
+        windowsHide: true,
+        windowsVerbatimArguments: true
+      })
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true
+          // Do NOT kill child tree: winws2.exe may already have started while a slow helper finishes
+          child.unref()
+          resolve({ exitCode: null, timedOut: true })
+        }
+      }, this.batchExitTimeoutMs)
+
+      child.once('error', err => {
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          reject(err)
+        }
+      })
+
+      child.once('exit', code => {
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          resolve({ exitCode: code, timedOut: false })
+        }
+      })
+    })
   }
 
   /**
-   * Poll briefly until winws2.exe / winws.exe / goodbyedpi.exe or the zapret service is confirmed alive.
+   * Check immediately if winws2.exe / winws.exe / goodbyedpi.exe or the zapret service is alive,
+   * then poll briefly only if not yet visible.
    */
   private async waitForZapretStart(checkServiceOnly = false): Promise<boolean> {
     for (let attempt = 0; attempt < this.verifyPollAttempts; attempt++) {
-      if (this.verifyPollIntervalMs > 0) {
+      if (attempt > 0 && this.verifyPollIntervalMs > 0) {
         await new Promise(resolve => setTimeout(resolve, this.verifyPollIntervalMs))
       }
       const running = checkServiceOnly
@@ -467,10 +501,7 @@ export class ZapretService {
   }
 
   /**
-   * Resume zapret safely when VPN is disconnected.
-   * Uses non-detached execFileAsync('powershell.exe', ..., { windowsHide: true }) because Node's `detached: true`
-   * passes DETACHED_PROCESS on Windows, which causes PowerShell 5.1 ConsoleHost to exit immediately with code 0
-   * without running -EncodedCommand. Start-Process itself already spawns the batch script & winws2.exe detached.
+   * Resume zapret safely when VPN is disconnected using native cmd.exe without PowerShell/AMSI overhead.
    */
   public async resumeZapretIfPaused(): Promise<boolean> {
     const settingsService = SettingsService.getInstance()
@@ -503,7 +534,8 @@ export class ZapretService {
         return false
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err)
-        logService.addLog(`Не удалось возобновить службу Zapret: ${msg}`, 'warn', 'system')
+        logService.writeTechnicalLog(`Failed to start zapret service: ${msg}`, 'error', 'system')
+        logService.addLog('Не удалось возобновить службу Zapret. Подробности в техническом логе.', 'warn', 'system')
         return false
       }
     }
@@ -518,15 +550,12 @@ export class ZapretService {
     logService.writeTechnicalLog(`Resuming Zapret (${scriptName}) from ${scriptPath}...`, 'info', 'system')
 
     try {
-      const encoded = this.buildLaunchZapretEncodedCommand(scriptPath)
-      const { stderr } = await execFileAsync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-        { timeout: 8000, windowsHide: true }
+      const { exitCode, timedOut } = await this.launchZapretBatchAsync(scriptPath)
+      logService.writeTechnicalLog(
+        `Zapret batch launcher finished (exitCode=${exitCode}, timedOut=${timedOut}).`,
+        'info',
+        'system'
       )
-      if (stderr && stderr.trim()) {
-        logService.writeTechnicalLog(`Zapret launcher stderr: ${stderr.trim()}`, 'warn', 'system')
-      }
 
       const verified = await this.waitForZapretStart(false)
       if (verified) {
@@ -535,7 +564,7 @@ export class ZapretService {
       }
 
       logService.writeTechnicalLog(
-        `Zapret script "${scriptPath}" was launched, but no winws2/winws/goodbyedpi process was detected after verification window.`,
+        `Zapret script "${scriptPath}" exited (code=${exitCode}, timedOut=${timedOut}), but no winws2/winws/goodbyedpi process was detected.`,
         'warn',
         'system'
       )
@@ -548,14 +577,13 @@ export class ZapretService {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       logService.writeTechnicalLog(`Failed to resume Zapret (${scriptPath}): ${msg}`, 'error', 'system')
-      logService.addLog(`Не удалось перезапустить Zapret (${scriptName}): ${msg}`, 'warn', 'system')
+      logService.addLog(`Не удалось перезапустить Zapret (${scriptName}). Подробности в техническом логе.`, 'warn', 'system')
       return false
     }
   }
 
   /**
-   * Instant emergency resumption on crash or exit (uses -EncodedCommand Start-Process -FilePath so scripts with
-   * spaces/parentheses launch detached without hanging cmd.exe or leaking directory handles, and clears wasZapretActive).
+   * Instant emergency resumption on crash or exit using native cmd.exe with zero pipe inheritance.
    */
   public syncEmergencyResume(): void {
     try {
@@ -579,13 +607,14 @@ export class ZapretService {
       const scriptPath = this.findZapretScript()
       if (scriptPath) {
         const scriptDir = path.dirname(scriptPath)
-        const encoded = this.buildLaunchZapretEncodedCommand(scriptPath)
-        execFileSyncSafe(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-          4000,
-          scriptDir
-        )
+        spawnSync('cmd.exe', ['/d', '/s', '/c', `""${scriptPath}""`], {
+          cwd: scriptDir,
+          env: { ...process.env, NO_UPDATE_CHECK: '1' },
+          stdio: 'ignore',
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          timeout: 3000
+        })
       }
     } catch {}
   }
