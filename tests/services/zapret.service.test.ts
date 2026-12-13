@@ -3,17 +3,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const { mockSpawn } = vi.hoisted(() => ({
-  mockSpawn: vi.fn(() => ({ unref: vi.fn(), on: vi.fn() }))
-}))
-
-vi.mock('node:child_process', () => ({
-  default: {
-    spawn: mockSpawn
-  },
-  spawn: mockSpawn
-}))
-
 vi.mock('../../electron/utils/exec', () => ({
   execFileAsync: vi.fn(async (_file: string, args: string[] = []) => {
     if (args.some(a => a.includes('winws.exe'))) {
@@ -30,11 +19,14 @@ vi.mock('../../electron/utils/exec', () => ({
   setRegistryDword: vi.fn(async () => true)
 }))
 
+const mockLogAdd = vi.fn()
+const mockLogTech = vi.fn()
+
 vi.mock('../../electron/services/log.service', () => ({
   LogService: {
     getInstance: vi.fn(() => ({
-      addLog: vi.fn(),
-      writeTechnicalLog: vi.fn()
+      addLog: mockLogAdd,
+      writeTechnicalLog: mockLogTech
     }))
   }
 }))
@@ -87,10 +79,23 @@ describe('ZapretService Security & Coexistence Suite', () => {
 
     zapretService = ZapretService.getInstance()
     ;(zapretService as any).wasRunningBeforeVpn = false
+    ;(zapretService as any).wasServiceBeforeVpn = false
     ;(zapretService as any).detectedScriptPath = null
+    ;(zapretService as any).verifyPollAttempts = 3
+    ;(zapretService as any).verifyPollIntervalMs = 0
+    vi.mocked(execModule.execFileAsync).mockImplementation(async (_file: string, args: readonly string[] = []) => {
+      if (args.some(a => a.includes('winws.exe'))) {
+        return { stdout: '"winws.exe","11756","Console"', stderr: '' }
+      }
+      if (args.some(a => a.includes('goodbyedpi.exe'))) {
+        return { stdout: 'INFO: No tasks are running', stderr: '' }
+      }
+      return { stdout: '', stderr: '' }
+    })
     mockSettings = {
       coexistWithZapret: true,
       wasZapretActive: false,
+      wasZapretService: false,
       zapretScriptPath: validScriptPath
     }
   })
@@ -148,24 +153,70 @@ describe('ZapretService Security & Coexistence Suite', () => {
     expect(paused).toBe(false)
   })
 
-  it('should resume zapret using -EncodedCommand Start-Process -FilePath $fullPath (handles spaces/parentheses like general (ALT11).bat)', async () => {
+  it('should resume zapret via non-detached execFileAsync powershell -EncodedCommand and verify process started (v2.0.2 regression)', async () => {
     mockSettings.wasZapretActive = true
     const resumed = await zapretService.resumeZapretIfPaused()
     expect(resumed).toBe(true)
     expect(mockSettings.wasZapretActive).toBe(false)
 
-    expect(mockSpawn).toHaveBeenCalledWith(
-      'powershell.exe',
-      expect.arrayContaining(['-NoProfile', '-NonInteractive', '-EncodedCommand']),
-      expect.objectContaining({ detached: true, windowsHide: true })
+    const psCall = vi.mocked(execModule.execFileAsync).mock.calls.find(c => c[0] === 'powershell.exe')
+    expect(psCall).toBeDefined()
+    expect(psCall![1]).toEqual(expect.arrayContaining(['-NoProfile', '-NonInteractive', '-EncodedCommand']))
+    expect(psCall![2]).toEqual(expect.objectContaining({ timeout: 8000, windowsHide: true }))
+
+    // Decode the UTF-16LE -EncodedCommand payload to verify safe -FilePath $fullPath + NO_UPDATE_CHECK
+    const psArgs = psCall![1] as string[]
+    const encodedIdx = psArgs.indexOf('-EncodedCommand')
+    const decodedScript = Buffer.from(psArgs[encodedIdx + 1], 'base64').toString('utf16le')
+    expect(decodedScript).toContain("$env:NO_UPDATE_CHECK = '1'")
+    expect(decodedScript).toContain('Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden -ErrorAction Stop')
+    expect(decodedScript).not.toContain('ArgumentList')
+    expect(mockLogAdd).toHaveBeenCalledWith(expect.stringContaining('Работа Zapret возобновлена'), 'success', 'system')
+  })
+
+  it('should log an honest warning and return false when Zapret process fails to start after launch (v2.0.2 regression)', async () => {
+    mockSettings.wasZapretActive = true
+    vi.mocked(execModule.execFileAsync).mockImplementation(async () => ({ stdout: 'INFO: No tasks are running', stderr: '' }))
+
+    const resumed = await zapretService.resumeZapretIfPaused()
+    expect(resumed).toBe(false)
+    expect(mockLogAdd).not.toHaveBeenCalledWith(expect.stringContaining('Работа Zapret возобновлена'), 'success', 'system')
+    expect(mockLogAdd).toHaveBeenCalledWith(expect.stringContaining('Не удалось подтвердить запуск Zapret'), 'warn', 'system')
+  })
+
+  it('should detect exact Zapret 2.0.0 script from MainWindowTitle even after parent cmd.exe exits', async () => {
+    const v2Dir = path.join(tempRoot, 'zapret-title-test')
+    const alt11 = path.join(v2Dir, 'general (ALT11).bat')
+    const alt14 = path.join(v2Dir, 'general (ALT14).bat')
+    const winws2 = path.join(v2Dir, 'bin', 'winws2.exe')
+    fs.mkdirSync(path.join(v2Dir, 'bin'), { recursive: true })
+    fs.writeFileSync(winws2, 'MZ')
+    fs.writeFileSync(alt11, '@echo off\n')
+    fs.writeFileSync(alt14, '@echo off\n')
+
+    vi.mocked(execModule.runPowerShell).mockResolvedValueOnce(
+      `EXE_PATH:${winws2}\nWIN_TITLE:zapret: general (ALT11)\n`
     )
 
-    // Decode the UTF-16LE -EncodedCommand payload to verify safe -FilePath $fullPath (never unquoted cmd.exe /c $cfg.file)
-    const spawnArgs = mockSpawn.mock.calls[0][1] as string[]
-    const encodedIdx = spawnArgs.indexOf('-EncodedCommand')
-    const decodedScript = Buffer.from(spawnArgs[encodedIdx + 1], 'base64').toString('utf16le')
-    expect(decodedScript).toContain('Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden')
-    expect(decodedScript).not.toContain('ArgumentList')
+    const detected = await zapretService.detectRunningZapretCommand()
+    expect(detected).toBe(path.resolve(alt11))
+  })
+
+  it('should preserve user-configured zapretScriptPath when neither parent cmd nor window title is available', async () => {
+    const v2Dir = path.join(tempRoot, 'zapret-preserve-test')
+    const alt11 = path.join(v2Dir, 'general (ALT11).bat')
+    const alt14 = path.join(v2Dir, 'general (ALT14).bat')
+    const winws2 = path.join(v2Dir, 'bin', 'winws2.exe')
+    fs.mkdirSync(path.join(v2Dir, 'bin'), { recursive: true })
+    fs.writeFileSync(winws2, 'MZ')
+    fs.writeFileSync(alt11, '@echo off\n')
+    fs.writeFileSync(alt14, '@echo off\n')
+
+    mockSettings.zapretScriptPath = alt11
+    vi.mocked(execModule.runPowerShell).mockResolvedValueOnce(`EXE_PATH:${winws2}\n`)
+
+    const detected = await zapretService.detectRunningZapretCommand()
+    expect(detected).toBe(path.resolve(alt11))
   })
 
   it('should not resume zapret if it was not active or coexistWithZapret is false', async () => {
@@ -194,14 +245,15 @@ describe('ZapretService Security & Coexistence Suite', () => {
     expect(execModule.execFileSyncSafe).toHaveBeenCalledWith(
       'powershell.exe',
       expect.arrayContaining(['-NoProfile', '-NonInteractive', '-EncodedCommand']),
-      3000,
+      4000,
       path.dirname(path.resolve(validScriptPath))
     )
 
     const syncArgs = vi.mocked(execModule.execFileSyncSafe).mock.calls[0][1] as string[]
     const encodedIdx = syncArgs.indexOf('-EncodedCommand')
     const decodedScript = Buffer.from(syncArgs[encodedIdx + 1], 'base64').toString('utf16le')
-    expect(decodedScript).toContain('Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden')
+    expect(decodedScript).toContain("$env:NO_UPDATE_CHECK = '1'")
+    expect(decodedScript).toContain('Start-Process -FilePath $fullPath -WorkingDirectory $cfg.dir -WindowStyle Hidden -ErrorAction Stop')
   })
 
   it('supports Zapret 2.0.0 directories containing bin/winws2.exe and new scripts like general (ALT14).bat', () => {

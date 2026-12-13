@@ -12,7 +12,7 @@ export type UpdateState =
   | 'error'
 
 export function useUpdater() {
-  const [currentVersion, setCurrentVersion] = useState('2.0.1')
+  const [currentVersion, setCurrentVersion] = useState('2.0.2')
   const [state, setState] = useState<UpdateState>('idle')
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
   const [progress, setProgress] = useState<UpdateProgress | null>(null)
