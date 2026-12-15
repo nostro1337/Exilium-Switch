@@ -25,6 +25,73 @@ export function safeDecodeURIComponent(value: string): string {
   }
 }
 
+/**
+ * Parse Hysteria 2 port hopping specification (`mport` / `ports` query param)
+ * into sing-box 1.14 `server_ports` range strings (`"start:end"`).
+ * Accepts comma-separated ranges (`20000-50000`, `20000:50000`) or single ports (`8443` -> `"8443:8443"`).
+ */
+export function parseHysteria2PortRanges(raw: string | null | undefined): string[] {
+  if (!raw || typeof raw !== 'string') return []
+  const ranges: string[] = []
+  const seen = new Set<string>()
+
+  for (const part of raw.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+
+    const rangeMatch = token.match(/^(\d{1,5})[-:](\d{1,5})$/)
+    if (rangeMatch) {
+      const start = parseInt(rangeMatch[1], 10)
+      const end = parseInt(rangeMatch[2], 10)
+      if (start >= 1 && start <= 65535 && end >= start && end <= 65535) {
+        const formatted = `${start}:${end}`
+        if (!seen.has(formatted)) {
+          seen.add(formatted)
+          ranges.push(formatted)
+        }
+      }
+      continue
+    }
+
+    const singleMatch = token.match(/^(\d{1,5})$/)
+    if (singleMatch) {
+      const single = parseInt(singleMatch[1], 10)
+      if (single >= 1 && single <= 65535) {
+        const formatted = `${single}:${single}`
+        if (!seen.has(formatted)) {
+          seen.add(formatted)
+          ranges.push(formatted)
+        }
+      }
+    }
+  }
+
+  return ranges
+}
+
+export function parseHopInterval(raw: string | null | undefined): string {
+  if (!raw || typeof raw !== 'string') return '30s'
+  const trimmed = raw.trim().toLowerCase()
+  const match = trimmed.match(/^(\d+)(s|m|h)?$/)
+  if (!match) return '30s'
+  const value = parseInt(match[1], 10)
+  if (!Number.isFinite(value) || value <= 0) return '30s'
+  const unit = match[2] || 's'
+  const totalSeconds = unit === 'h' ? value * 3600 : unit === 'm' ? value * 60 : value
+  // sing-box 1.14+ fails at runtime ("hop interval must be at least 5 seconds") if < 5s
+  if (totalSeconds < 5) return '5s'
+  return `${value}${unit}`
+}
+
+function parsePositiveMbps(raw: string | null | undefined): number | undefined {
+  if (!raw || typeof raw !== 'string') return undefined
+  const match = raw.trim().match(/^(\d+)(?:\s*mbps)?$/i)
+  if (!match) return undefined
+  const value = parseInt(match[1], 10)
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  return value
+}
+
 export function parseProxyUri(rawUrl: string): ParsedProxyUri {
   let parsed: URL
   try {
@@ -65,10 +132,12 @@ export function parseProxyUri(rawUrl: string): ParsedProxyUri {
     const insecure = params.get('insecure') === '1' || params.get('insecure') === 'true'
     const obfsType = params.get('obfs') || ''
     const obfsPassword = params.get('obfs-password') || ''
-    const parsedUp = parseInt(params.get('upmbps') || '100', 10)
-    const parsedDown = parseInt(params.get('downmbps') || '250', 10)
-    const upMbps = Number.isFinite(parsedUp) && parsedUp > 0 ? parsedUp : 100
-    const downMbps = Number.isFinite(parsedDown) && parsedDown > 0 ? parsedDown : 250
+    const parsedUp = parsePositiveMbps(params.get('upmbps') ?? params.get('up_mbps') ?? params.get('up'))
+    const parsedDown = parsePositiveMbps(params.get('downmbps') ?? params.get('down_mbps') ?? params.get('down'))
+    const serverPorts = parseHysteria2PortRanges(params.get('mport') || params.get('ports'))
+    const hopInterval = parseHopInterval(
+      params.get('hop_interval') || params.get('hop-interval') || params.get('hopInterval')
+    )
 
     const tlsObj: Record<string, unknown> = {
       enabled: true,
@@ -83,11 +152,23 @@ export function parseProxyUri(rawUrl: string): ParsedProxyUri {
       tag: 'proxy-out',
       server,
       server_port: port,
-      up_mbps: upMbps,
-      down_mbps: downMbps,
       password: credential,
       domain_resolver: { server: 'dns-direct', strategy: 'ipv4_only' },
       tls: tlsObj
+    }
+
+    // Only emit explicit Brutal bandwidth caps when valid positive values are specified in URI;
+    // omitting them allows sing-box 1.14+ to use pure adaptive BBR symmetric with the server.
+    if (parsedUp !== undefined) {
+      outbound.up_mbps = parsedUp
+    }
+    if (parsedDown !== undefined) {
+      outbound.down_mbps = parsedDown
+    }
+
+    if (serverPorts.length > 0) {
+      outbound.server_ports = serverPorts
+      outbound.hop_interval = hopInterval
     }
 
     if (obfsType === 'salamander' && obfsPassword) {

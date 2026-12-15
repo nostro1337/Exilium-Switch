@@ -158,7 +158,7 @@ describe('ProfileService Security (Path Traversal), Isolation & Pure Read', () =
     expect(diskContent.inbounds[0].address).toEqual(['172.19.0.1/30'])
     expect(diskContent.inbounds[0].stack).toBe('system')
     expect(diskContent.outbounds[0].domain_strategy).toBeUndefined()
-    expect(diskContent.outbounds[0].tls.server_name).toBe('github.com')
+    expect(diskContent.outbounds[0].tls.server_name).toBe('www.mozilla.org')
     expect(diskContent.outbounds[0].tls.reality.short_id).toBe('d2206270cdf067')
   })
 })
