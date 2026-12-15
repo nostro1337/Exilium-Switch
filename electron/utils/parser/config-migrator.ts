@@ -30,13 +30,87 @@ function hasDnsServerTag(config: Record<string, unknown>, tag: string): boolean 
   return (dns.servers as Record<string, unknown>[]).some(s => s && s.tag === tag)
 }
 
+const NON_PROXY_OUTBOUND_TYPES = new Set(['direct', 'block', 'dns'])
+const NON_PROXY_OUTBOUND_TAGS = new Set(['direct', 'block', 'reject', 'dns-out'])
+
+function getProxyOutboundTags(config: Record<string, unknown>): string[] {
+  if (!Array.isArray(config.outbounds)) return []
+  const tags: string[] = []
+  for (const o of config.outbounds as Record<string, unknown>[]) {
+    if (!o || typeof o !== 'object') continue
+    const tag = typeof o.tag === 'string' ? o.tag.trim() : ''
+    const type = typeof o.type === 'string' ? o.type.trim().toLowerCase() : ''
+    if (!tag || NON_PROXY_OUTBOUND_TAGS.has(tag) || NON_PROXY_OUTBOUND_TYPES.has(type)) continue
+    tags.push(tag)
+  }
+  return tags
+}
+
+function isMultiOutboundCascade(config: Record<string, unknown>): boolean {
+  return getProxyOutboundTags(config).length > 1
+}
+
 /**
- * Determines whether a config uses Exilium's standard tag convention (or is a partial fixture without outbounds/dns.servers).
- * Prevents migrateLegacyConfig from injecting dangling "proxy-out" / "dns-direct" / "dns-remote" tags into custom user JSONs.
+ * Resolves the effective default proxy outbound tag for Exilium-managed configs
+ * (supports standard `proxy-out`, `route.final`, and cascade `proxy-nl`), while
+ * returning null for arbitrary third-party configs with custom tag conventions.
  */
-function supportsProxyOutTag(config: Record<string, unknown>): boolean {
+function resolveDefaultProxyOutbound(config: Record<string, unknown>): string | null {
+  if (!Array.isArray(config.outbounds) || config.outbounds.length === 0) {
+    return 'proxy-out'
+  }
+
+  const proxyTags = getProxyOutboundTags(config)
+  if (proxyTags.length === 0) return null
+
+  const isExiliumManaged =
+    hasOutboundTag(config, 'proxy-out') ||
+    hasOutboundTag(config, 'proxy-nl') ||
+    (hasOutboundTag(config, 'direct') &&
+      (hasDnsServerTag(config, 'dns-remote') || hasDnsServerTag(config, 'dns-direct')))
+
+  if (!isExiliumManaged) return null
+
+  const route = config.route && typeof config.route === 'object' ? (config.route as Record<string, unknown>) : null
+  const routeFinal = route && typeof route.final === 'string' ? route.final.trim() : ''
+
+  if (routeFinal && proxyTags.includes(routeFinal)) {
+    return routeFinal
+  }
+  if (proxyTags.includes('proxy-nl')) {
+    return 'proxy-nl'
+  }
+  if (proxyTags.includes('proxy-out')) {
+    return 'proxy-out'
+  }
+  return proxyTags[0]
+}
+
+function isProxyRouteOutbound(config: Record<string, unknown>, outbound: unknown): boolean {
+  if (typeof outbound !== 'string' || !outbound.trim()) return false
+  if (NON_PROXY_OUTBOUND_TAGS.has(outbound)) return false
   if (!Array.isArray(config.outbounds) || config.outbounds.length === 0) return true
-  return hasOutboundTag(config, 'proxy-out')
+  return getProxyOutboundTags(config).includes(outbound)
+}
+
+function isDanglingProxyOut(config: Record<string, unknown>, outbound: unknown): boolean {
+  return (
+    outbound === 'proxy-out' &&
+    Array.isArray(config.outbounds) &&
+    config.outbounds.length > 0 &&
+    !hasOutboundTag(config, 'proxy-out')
+  )
+}
+
+function isStreamingOrAiRule(rule: Record<string, unknown>): boolean {
+  if (!Array.isArray(rule.domain_suffix)) return false
+  const suffixes = rule.domain_suffix as string[]
+  return (
+    suffixes.includes('google.com') ||
+    suffixes.includes('youtube.com') ||
+    suffixes.includes('openai.com') ||
+    suffixes.includes('gemini.google.com')
+  )
 }
 
 function supportsDirectTag(config: Record<string, unknown>): boolean {
@@ -57,14 +131,14 @@ function supportsDnsTag(config: Record<string, unknown>, tag: string): boolean {
  * - DNS rule resolving TORRENT_TRACKER_DOMAINS via dns-remote (only if dns-remote exists)
  * - find_process: true in route block
  * - Multicast 224.0.0.0/4 -> direct (only if direct exists)
- * - TORRENT_TRACKER_DOMAINS -> proxy-out (only if proxy-out exists)
+ * - TORRENT_TRACKER_DOMAINS -> effective proxy outbound (preserving cascade outbound & deduplicating)
  * - TORRENT_PROCESSES -> direct strictly after tracker rule
  */
 export function patchConfigWithTorrentRouting(config: Record<string, unknown>): boolean {
   if (!config || typeof config !== 'object') return false
   let changed = false
 
-  const canUseProxyOut = supportsProxyOutTag(config)
+  const defaultProxyOutbound = resolveDefaultProxyOutbound(config)
   const canUseDirect = supportsDirectTag(config)
   const canUseDnsRemote = supportsDnsTag(config, 'dns-remote')
 
@@ -77,19 +151,31 @@ export function patchConfigWithTorrentRouting(config: Record<string, unknown>): 
     }
 
     if (Array.isArray(dns.rules) && canUseDnsRemote) {
-      const trackerRule = (dns.rules as Record<string, unknown>[]).find(
-        r => r && Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('rutracker.org')
-      )
+      const dnsRules = dns.rules as Record<string, unknown>[]
+      const trackerRuleIndices: number[] = []
+      dnsRules.forEach((r, idx) => {
+        if (r && Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('rutracker.org')) {
+          trackerRuleIndices.push(idx)
+        }
+      })
 
-      if (!trackerRule) {
-        dns.rules.unshift({
+      if (trackerRuleIndices.length === 0) {
+        dnsRules.unshift({
           domain_suffix: TORRENT_TRACKER_DOMAINS,
           server: 'dns-remote'
         })
         changed = true
-      } else if (!arraysEqual(trackerRule.domain_suffix as unknown[], TORRENT_TRACKER_DOMAINS)) {
-        trackerRule.domain_suffix = TORRENT_TRACKER_DOMAINS
-        changed = true
+      } else {
+        const primaryRule = dnsRules[trackerRuleIndices[0]]
+        if (!arraysEqual(primaryRule.domain_suffix as unknown[], TORRENT_TRACKER_DOMAINS)) {
+          primaryRule.domain_suffix = TORRENT_TRACKER_DOMAINS
+          changed = true
+        }
+        // Remove any duplicate tracker DNS rules
+        for (let i = trackerRuleIndices.length - 1; i >= 1; i--) {
+          dnsRules.splice(trackerRuleIndices[i], 1)
+          changed = true
+        }
       }
     }
   }
@@ -102,7 +188,7 @@ export function patchConfigWithTorrentRouting(config: Record<string, unknown>): 
       changed = true
     }
 
-    if (Array.isArray(route.rules) && canUseProxyOut && canUseDirect) {
+    if (Array.isArray(route.rules) && defaultProxyOutbound && canUseDirect) {
       const rules = route.rules as Record<string, unknown>[]
 
       // Ensure multicast rule exists
@@ -116,23 +202,52 @@ export function patchConfigWithTorrentRouting(config: Record<string, unknown>): 
         changed = true
       }
 
-      // Ensure tracker rule exists and is up to date
-      let trackerIdx = rules.findIndex(
-        r =>
+      // Ensure tracker rule exists (preserving any existing proxy outbound in cascades),
+      // heal any dangling `proxy-out` left by legacy migrations, and deduplicate
+      const trackerIndices: number[] = []
+      rules.forEach((r, idx) => {
+        if (
+          r &&
           Array.isArray(r.domain_suffix) &&
           (r.domain_suffix as string[]).includes('rutracker.org') &&
-          r.outbound === 'proxy-out'
-      )
-      if (trackerIdx === -1) {
+          (isProxyRouteOutbound(config, r.outbound) || isDanglingProxyOut(config, r.outbound))
+        ) {
+          trackerIndices.push(idx)
+        }
+      })
+
+      let trackerIdx: number
+      if (trackerIndices.length === 0) {
         const multiIdx = rules.findIndex(
           r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('224.0.0.0/4')
         )
         const insertIdx = multiIdx !== -1 ? multiIdx + 1 : rules.length
-        rules.splice(insertIdx, 0, { domain_suffix: TORRENT_TRACKER_DOMAINS, outbound: 'proxy-out' })
+        rules.splice(insertIdx, 0, { domain_suffix: TORRENT_TRACKER_DOMAINS, outbound: defaultProxyOutbound })
         trackerIdx = insertIdx
         changed = true
       } else {
+        // Prefer keeping the first rule with a valid proxy outbound (e.g. proxy-nl) over a dangling proxy-out
+        const keepIdx =
+          trackerIndices.find(idx => isProxyRouteOutbound(config, rules[idx].outbound)) ?? trackerIndices[0]
+        for (let i = trackerIndices.length - 1; i >= 0; i--) {
+          const idx = trackerIndices[i]
+          if (idx !== keepIdx) {
+            rules.splice(idx, 1)
+            changed = true
+          }
+        }
+        trackerIdx = rules.findIndex(
+          r =>
+            r &&
+            Array.isArray(r.domain_suffix) &&
+            (r.domain_suffix as string[]).includes('rutracker.org') &&
+            (isProxyRouteOutbound(config, r.outbound) || isDanglingProxyOut(config, r.outbound))
+        )
         const trackerRule = rules[trackerIdx]
+        if (isDanglingProxyOut(config, trackerRule.outbound)) {
+          trackerRule.outbound = defaultProxyOutbound
+          changed = true
+        }
         if (!arraysEqual(trackerRule.domain_suffix as unknown[], TORRENT_TRACKER_DOMAINS)) {
           trackerRule.domain_suffix = TORRENT_TRACKER_DOMAINS
           changed = true
@@ -161,7 +276,7 @@ export function patchConfigWithTorrentRouting(config: Record<string, unknown>): 
             r =>
               Array.isArray(r.domain_suffix) &&
               (r.domain_suffix as string[]).includes('rutracker.org') &&
-              r.outbound === 'proxy-out'
+              isProxyRouteOutbound(config, r.outbound)
           )
           rules.splice(newTrackerIdx + 1, 0, removed)
           changed = true
@@ -182,7 +297,8 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
   if (!config || typeof config !== 'object') return false
   let changed = false
 
-  const canUseProxyOut = supportsProxyOutTag(config)
+  const defaultProxyOutbound = resolveDefaultProxyOutbound(config)
+  const isCascade = isMultiOutboundCascade(config)
   const canUseDnsDirect = hasDnsServerTag(config, 'dns-direct')
   const canUseDnsRemote = supportsDnsTag(config, 'dns-remote')
 
@@ -359,16 +475,8 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
         changed = true
       }
 
-      // STREAMING_AND_AI_DOMAINS
-      const streamingRule = dnsRules.find(
-        r =>
-          r &&
-          Array.isArray(r.domain_suffix) &&
-          ((r.domain_suffix as string[]).includes('google.com') ||
-            (r.domain_suffix as string[]).includes('youtube.com') ||
-            (r.domain_suffix as string[]).includes('openai.com') ||
-            (r.domain_suffix as string[]).includes('gemini.google.com'))
-      )
+      // STREAMING_AND_AI_DOMAINS (preserve custom cascade DNS splits!)
+      const streamingRule = dnsRules.find(r => r && isStreamingOrAiRule(r))
 
       if (!streamingRule) {
         dnsRules.push({
@@ -376,7 +484,7 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
           server: 'dns-remote'
         })
         changed = true
-      } else {
+      } else if (!isCascade) {
         if (!arraysEqual(streamingRule.domain_suffix as unknown[], STREAMING_AND_AI_DOMAINS)) {
           streamingRule.domain_suffix = STREAMING_AND_AI_DOMAINS
           changed = true
@@ -474,10 +582,45 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
         changed = true
       }
 
-      // Only inject/align Exilium proxy-out route rules when proxy-out tag is valid
-      if (canUseProxyOut) {
+      // Only inject/align Exilium proxy route rules when an Exilium proxy outbound is resolved
+      if (defaultProxyOutbound) {
+        // Heal dangling `outbound: "proxy-out"` rules injected by pre-v2.0.4 migrations into cascades
+        if (defaultProxyOutbound !== 'proxy-out' && !hasOutboundTag(config, 'proxy-out')) {
+          const hasValidTg = rules.some(
+            r => r && Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('149.154.160.0/20') && isProxyRouteOutbound(config, r.outbound)
+          )
+          const hasValidStreaming = rules.some(
+            r => r && isStreamingOrAiRule(r) && isProxyRouteOutbound(config, r.outbound)
+          )
+          const hasValidDiscord = rules.some(
+            r => r && Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('discord.gg') && isProxyRouteOutbound(config, r.outbound)
+          )
+          const hasValidDiscordUdp = rules.some(
+            r => r && r.network === 'udp' && Array.isArray(r.port_range) && (r.port_range as string[]).includes('19294:19344') && isProxyRouteOutbound(config, r.outbound)
+          )
+
+          for (let i = rules.length - 1; i >= 0; i--) {
+            const r = rules[i]
+            if (!r || r.outbound !== 'proxy-out') continue
+            const isDupTg = hasValidTg && Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('149.154.160.0/20')
+            const isDupStreaming = hasValidStreaming && isStreamingOrAiRule(r)
+            const isDupDiscord = hasValidDiscord && Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('discord.gg')
+            const isDupDiscordUdp = hasValidDiscordUdp && r.network === 'udp' && Array.isArray(r.port_range) && (r.port_range as string[]).includes('19294:19344')
+            if (isDupTg || isDupStreaming || isDupDiscord || isDupDiscordUdp) {
+              rules.splice(i, 1)
+            } else {
+              r.outbound = defaultProxyOutbound
+            }
+            changed = true
+          }
+        }
+
         const tgIdx = rules.findIndex(
-          r => r && Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('149.154.160.0/20') && r.outbound === 'proxy-out'
+          r =>
+            r &&
+            Array.isArray(r.ip_cidr) &&
+            (r.ip_cidr as string[]).includes('149.154.160.0/20') &&
+            isProxyRouteOutbound(config, r.outbound)
         )
         const ruDirectIdx = rules.findIndex(
           r => r && Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('ru') && r.outbound === 'direct'
@@ -493,7 +636,7 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
             : rules.length
 
         if (tgIdx === -1) {
-          rules.splice(safeTargetIdx, 0, { ip_cidr: TELEGRAM_IP_CIDRS, outbound: 'proxy-out' })
+          rules.splice(safeTargetIdx, 0, { ip_cidr: TELEGRAM_IP_CIDRS, outbound: defaultProxyOutbound })
           changed = true
         } else {
           const tgRule = rules[tgIdx]
@@ -509,32 +652,29 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
           }
         }
 
-        // STREAMING_AND_AI_DOMAINS
+        // STREAMING_AND_AI_DOMAINS (preserve intentional multi-outbound cascade splits!)
         const streamingRouteRule = rules.find(
-          r =>
-            r &&
-            Array.isArray(r.domain_suffix) &&
-            ((r.domain_suffix as string[]).includes('google.com') ||
-              (r.domain_suffix as string[]).includes('youtube.com') ||
-              (r.domain_suffix as string[]).includes('openai.com') ||
-              (r.domain_suffix as string[]).includes('gemini.google.com')) &&
-            r.outbound === 'proxy-out'
+          r => r && isStreamingOrAiRule(r) && isProxyRouteOutbound(config, r.outbound)
         )
 
         if (!streamingRouteRule) {
           rules.push({
             domain_suffix: STREAMING_AND_AI_DOMAINS,
-            outbound: 'proxy-out'
+            outbound: defaultProxyOutbound
           })
           changed = true
-        } else if (!arraysEqual(streamingRouteRule.domain_suffix as unknown[], STREAMING_AND_AI_DOMAINS)) {
+        } else if (!isCascade && !arraysEqual(streamingRouteRule.domain_suffix as unknown[], STREAMING_AND_AI_DOMAINS)) {
           streamingRouteRule.domain_suffix = STREAMING_AND_AI_DOMAINS
           changed = true
         }
 
         // DISCORD_DOMAINS
         const discordRouteRule = rules.find(
-          r => r && Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('discord.gg') && r.outbound === 'proxy-out'
+          r =>
+            r &&
+            Array.isArray(r.domain_suffix) &&
+            (r.domain_suffix as string[]).includes('discord.gg') &&
+            isProxyRouteOutbound(config, r.outbound)
         )
 
         if (discordRouteRule && !arraysEqual(discordRouteRule.domain_suffix as unknown[], DISCORD_DOMAINS)) {
@@ -544,13 +684,18 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
 
         // Discord voice UDP range
         const discordUdpRule = rules.find(
-          r => r && r.network === 'udp' && Array.isArray(r.port_range) && (r.port_range as string[]).includes('19294:19344')
+          r =>
+            r &&
+            r.network === 'udp' &&
+            Array.isArray(r.port_range) &&
+            (r.port_range as string[]).includes('19294:19344') &&
+            isProxyRouteOutbound(config, r.outbound)
         )
         if (!discordUdpRule) {
           rules.push({
             network: 'udp',
             port_range: DISCORD_VOICE_UDP_PORTS,
-            outbound: 'proxy-out'
+            outbound: defaultProxyOutbound
           })
           changed = true
         } else if (!arraysEqual(discordUdpRule.port_range as unknown[], DISCORD_VOICE_UDP_PORTS)) {

@@ -3,6 +3,7 @@ import {
   convertVlessToSingBoxConfig,
   patchConfigWithTorrentRouting,
   migrateLegacyConfig,
+  parseHopInterval,
   RUSSIAN_AND_CIS_DOMAINS,
   DISCORD_DOMAINS,
   STREAMING_AND_AI_DOMAINS,
@@ -523,7 +524,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(changed2).toBe(false)
   })
 
-  it('should migrate deprecated example.org Reality SNI on 203.0.113.10 to github.com', () => {
+  it('should migrate deprecated example.org Reality SNI on 203.0.113.10 to www.mozilla.org', () => {
     const oldExampleConfig: Record<string, unknown> = {
       log: { level: 'info', timestamp: true },
       outbounds: [
@@ -546,7 +547,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
     const changed = migrateLegacyConfig(oldExampleConfig)
     expect(changed).toBe(true)
     expect((oldExampleConfig.log as any).level).toBe('warn')
-    expect((oldExampleConfig.outbounds as any[])[0].tls.server_name).toBe('github.com')
+    expect((oldExampleConfig.outbounds as any[])[0].tls.server_name).toBe('www.mozilla.org')
     expect((oldExampleConfig.outbounds as any[])[0].tls.utls.fingerprint).toBe('firefox')
     expect((oldExampleConfig.outbounds as any[])[0].tcp_fast_open).toBe(false)
     expect(migrateLegacyConfig(oldExampleConfig)).toBe(false)
@@ -732,7 +733,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
     const changed = migrateLegacyConfig(customKeyConfig)
     expect(changed).toBe(true)
     const tls = (customKeyConfig.outbounds as any[])[0].tls
-    expect(tls.server_name).toBe('github.com')
+    expect(tls.server_name).toBe('www.mozilla.org')
     expect(tls.reality.short_id).toBe('a1b2c3d4')
     // Must not clobber user's own rotated Reality public_key
     expect(tls.reality.public_key).toBe('my-custom-rotated-key')
@@ -881,11 +882,332 @@ describe('VLESS Parser & Config Generator Engine', () => {
       }
     }
 
-    const negHy2Link = 'hysteria2://pass@203.0.113.10:443?upmbps=-50&downmbps=0&sni=example.com#NegBw'
+    const negHy2Link = 'hysteria2://pass@203.0.113.10:8443?upmbps=-50&downmbps=0&sni=203.0.113.10#NegBw'
     const { config: hy2Cfg } = convertVlessToSingBoxConfig(negHy2Link, 'home')
     const hy2Out = (hy2Cfg.outbounds as Record<string, unknown>[])[0]
-    expect(hy2Out.up_mbps).toBe(100)
-    expect(hy2Out.down_mbps).toBe(250)
+    expect(hy2Out.up_mbps).toBeUndefined()
+    expect(hy2Out.down_mbps).toBeUndefined()
+  })
+
+  it('should parse Hysteria 2 mport/ports for port hopping, use adaptive BBR when bandwidth omitted, and pass sing-box check', () => {
+    const mportLink = 'hysteria2://SecretPass123@203.0.113.10:8443?security=tls&sni=203.0.113.10&mport=20000-50000#NL-Hy2-Hop'
+    const { config, name } = convertVlessToSingBoxConfig(mportLink, 'home')
+    expect(name).toBe('NL-Hy2-Hop')
+
+    const proxyOut = (config.outbounds as Record<string, unknown>[])[0]
+    expect(proxyOut.type).toBe('hysteria2')
+    expect(proxyOut.server_port).toBe(8443)
+    expect(proxyOut.server_ports).toEqual(['20000:50000'])
+    expect(proxyOut.hop_interval).toBe('30s')
+    // Adaptive BBR: no hardcoded up_mbps/down_mbps when omitted in URI
+    expect(proxyOut.up_mbps).toBeUndefined()
+    expect(proxyOut.down_mbps).toBeUndefined()
+
+    // Multi-range + single port + custom hop-interval via `ports=` alias
+    const multiPortLink = 'hy2://SecretPass123@203.0.113.10:8443?sni=203.0.113.10&ports=8443,20000-30000,40000:50000,bad,70000-80000,20000-30000&hop_interval=15#NL-Multi'
+    const { config: multiCfg } = convertVlessToSingBoxConfig(multiPortLink, 'home')
+    const multiOut = (multiCfg.outbounds as Record<string, unknown>[])[0]
+    expect(multiOut.server_ports).toEqual(['8443:8443', '20000:30000', '40000:50000'])
+    expect(multiOut.hop_interval).toBe('15s')
+
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      for (const [label, cfg] of [['mport', config], ['multi', multiCfg]] as const) {
+        const tmpPath = path.join(os.tmpdir(), `singbox-hy2-${label}-${Date.now()}.json`)
+        try {
+          fs.writeFileSync(tmpPath, JSON.stringify(cfg, null, 2), 'utf-8')
+          expect(() => execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })).not.toThrow()
+        } finally {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+        }
+      }
+    }
+  })
+
+  it('should preserve multi-outbound cascade rules, resolve proxy-nl/route.final, deduplicate torrent trackers, and validate with sing-box', () => {
+    const cascadeConfig: Record<string, unknown> = {
+      log: { level: 'warn', timestamp: true },
+      dns: {
+        servers: [
+          { tag: 'dns-direct', type: 'udp', server: '77.88.8.8', server_port: 53, detour: 'direct' },
+          { tag: 'dns-remote', type: 'udp', server: '8.8.8.8', server_port: 53, detour: 'proxy-nl' }
+        ],
+        rules: [
+          { domain_suffix: ['rutracker.org'], server: 'dns-remote' },
+          { domain_suffix: ['rutracker.org', 'rutor.info'], server: 'dns-remote' },
+          { domain_suffix: ['ru'], server: 'dns-direct' }
+        ],
+        final: 'dns-remote',
+        strategy: 'ipv4_only',
+        reverse_mapping: true
+      },
+      inbounds: [
+        {
+          type: 'tun',
+          tag: 'tun-in',
+          interface_name: 'singbox-tun0',
+          address: ['172.19.0.1/30'],
+          dns_address: ['172.19.0.2'],
+          stack: 'system',
+          auto_route: true,
+          strict_route: true
+        }
+      ],
+      outbounds: [
+        {
+          type: 'vless',
+          tag: 'proxy-nl',
+          server: '203.0.113.10',
+          server_port: 443,
+          uuid: '00000000-0000-4000-8000-000000000001',
+          flow: 'xtls-rprx-vision',
+          tls: {
+            enabled: true,
+            server_name: 'github.com',
+            utls: { enabled: true, fingerprint: 'firefox' },
+            reality: { enabled: true, public_key: 'TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000', short_id: 'a1b2c3d4' }
+          }
+        },
+        {
+          type: 'http',
+          tag: 'proxy-us',
+          server: '203.0.113.10',
+          server_port: 8080,
+          detour: 'proxy-nl'
+        },
+        { type: 'direct', tag: 'direct', domain_resolver: 'dns-direct' }
+      ],
+      route: {
+        auto_detect_interface: true,
+        default_domain_resolver: 'dns-direct',
+        find_process: true,
+        rules: [
+          { action: 'sniff' },
+          { protocol: 'dns', action: 'hijack-dns' },
+          { ip_cidr: ['172.19.0.2/32'], action: 'reject' },
+          { protocol: 'quic', action: 'reject' },
+          { ip_is_private: true, outbound: 'direct' },
+          { ip_cidr: ['224.0.0.0/4'], outbound: 'direct' },
+          { ip_cidr: ['149.154.160.0/20'], outbound: 'proxy-nl' },
+          { domain_suffix: ['rutracker.org'], outbound: 'proxy-nl' },
+          { domain_suffix: ['rutracker.org', 'rutor.info'], outbound: 'proxy-us' },
+          { process_name: ['qbittorrent.exe'], outbound: 'direct' },
+          { domain_suffix: ['ru'], outbound: 'direct' },
+          { domain_suffix: ['openai.com', 'claude.ai'], outbound: 'proxy-us' },
+          { domain_suffix: ['youtube.com'], outbound: 'proxy-nl' }
+        ],
+        final: 'proxy-nl'
+      }
+    }
+
+    expect(migrateLegacyConfig(cascadeConfig)).toBe(true)
+
+    const dnsRules = (cascadeConfig.dns as any).rules as Record<string, unknown>[]
+    const dnsTrackerRules = dnsRules.filter(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('rutracker.org'))
+    expect(dnsTrackerRules).toHaveLength(1)
+    expect(dnsTrackerRules[0].domain_suffix).toEqual(TORRENT_TRACKER_DOMAINS)
+
+    const routeRules = (cascadeConfig.route as any).rules as Record<string, unknown>[]
+    // Must NEVER inject dangling proxy-out rules into cascade
+    expect(routeRules.some(r => r.outbound === 'proxy-out')).toBe(false)
+
+    // Deduplicated torrent tracker rule preserves proxy-nl outbound
+    const trackerRules = routeRules.filter(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('rutracker.org'))
+    expect(trackerRules).toHaveLength(1)
+    expect(trackerRules[0].outbound).toBe('proxy-nl')
+    expect(trackerRules[0].domain_suffix).toEqual(TORRENT_TRACKER_DOMAINS)
+
+    // Telegram rule preserved on proxy-nl
+    const tgRule = routeRules.find(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('149.154.160.0/20'))
+    expect(tgRule?.outbound).toBe('proxy-nl')
+
+    // Cascade AI/streaming split preserved intact (not overwritten!)
+    const aiRule = routeRules.find(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('openai.com'))
+    expect(aiRule?.outbound).toBe('proxy-us')
+    expect(aiRule?.domain_suffix).toEqual(['openai.com', 'claude.ai'])
+    const ytRule = routeRules.find(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('youtube.com'))
+    expect(ytRule?.outbound).toBe('proxy-nl')
+
+    // Missing Discord UDP rule uses resolved route.final (proxy-nl), not proxy-out
+    const discordUdp = routeRules.find(r => r.network === 'udp' && Array.isArray(r.port_range))
+    expect(discordUdp?.outbound).toBe('proxy-nl')
+
+    // Existing github.com SNI preserved for backward compatibility
+    expect((cascadeConfig.outbounds as any[])[0].tls.server_name).toBe('github.com')
+
+    // Idempotent on second pass
+    expect(migrateLegacyConfig(cascadeConfig)).toBe(false)
+
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      const tmpPath = path.join(os.tmpdir(), `singbox-cascade-${Date.now()}.json`)
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(cascadeConfig, null, 2), 'utf-8')
+        expect(() => execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })).not.toThrow()
+      } finally {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      }
+    }
+  })
+
+  it('should clamp Hysteria 2 hop_interval to sing-box minimum 5s and support bandwidth param aliases', () => {
+    expect(parseHopInterval(undefined)).toBe('30s')
+    expect(parseHopInterval('')).toBe('30s')
+    expect(parseHopInterval('0s')).toBe('30s')
+    expect(parseHopInterval('bad')).toBe('30s')
+    expect(parseHopInterval('1s')).toBe('5s')
+    expect(parseHopInterval('4')).toBe('5s')
+    expect(parseHopInterval('5s')).toBe('5s')
+    expect(parseHopInterval('1m')).toBe('1m')
+    expect(parseHopInterval('2h')).toBe('2h')
+
+    const lowHopUri = 'hysteria2://SecretPass123@203.0.113.10:8443?mport=20000-50000&hop_interval=2s&up_mbps=50mbps&down=120#ClampHop'
+    const { config } = convertVlessToSingBoxConfig(lowHopUri, 'home')
+    const out = (config.outbounds as Record<string, unknown>[])[0]
+    expect(out.hop_interval).toBe('5s')
+    expect(out.up_mbps).toBe(50)
+    expect(out.down_mbps).toBe(120)
+
+    const garbageBwUri = 'hysteria2://SecretPass123@203.0.113.10:8443?up=100abc&down_mbps=0#AdaptiveBbr'
+    const { config: bbrCfg } = convertVlessToSingBoxConfig(garbageBwUri, 'home')
+    const bbrOut = (bbrCfg.outbounds as Record<string, unknown>[])[0]
+    expect(bbrOut.up_mbps).toBeUndefined()
+    expect(bbrOut.down_mbps).toBeUndefined()
+
+    // Verify VPS Office WS subscription URI without explicit sni= parses cleanly with IP SNI fallback
+    const officeSubUri = 'vless://00000000-0000-4000-8000-000000000002@203.0.113.10:2096?host=&path=%2Foffice-ws&security=tls&type=ws#Office'
+    const { config: officeCfg } = convertVlessToSingBoxConfig(officeSubUri, 'office')
+    const officeOut = (officeCfg.outbounds as Record<string, unknown>[])[0]
+    expect((officeOut.tls as any).server_name).toBe('203.0.113.10')
+    expect((officeOut.transport as any).path).toBe('/office-ws')
+    expect((officeOut.transport as any).headers).toBeUndefined()
+
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      for (const [label, cfg] of [['clamphop', config], ['office-sub', officeCfg]] as const) {
+        const tmpPath = path.join(os.tmpdir(), `singbox-${label}-${Date.now()}.json`)
+        try {
+          fs.writeFileSync(tmpPath, JSON.stringify(cfg, null, 2), 'utf-8')
+          expect(() => execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })).not.toThrow()
+        } finally {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+        }
+      }
+    }
+  })
+
+  it('should heal pre-v2.0.4 dangling proxy-out rules in cascades and preserve cascade DNS splits', () => {
+    const corruptedCascade: Record<string, unknown> = {
+      log: { level: 'warn', timestamp: true },
+      dns: {
+        servers: [
+          { tag: 'dns-direct', type: 'udp', server: '77.88.8.8', server_port: 53, detour: 'direct' },
+          { tag: 'dns-remote', type: 'udp', server: '8.8.8.8', server_port: 53, detour: 'proxy-nl' },
+          { tag: 'dns-us', type: 'udp', server: '1.1.1.1', server_port: 53, detour: 'proxy-us' }
+        ],
+        rules: [
+          { domain_suffix: ['rutracker.org'], server: 'dns-remote' },
+          { domain_suffix: ['openai.com', 'claude.ai'], server: 'dns-us' },
+          { domain_suffix: ['youtube.com'], server: 'dns-remote' }
+        ],
+        final: 'dns-remote',
+        strategy: 'ipv4_only',
+        reverse_mapping: true
+      },
+      inbounds: [
+        {
+          type: 'tun',
+          tag: 'tun-in',
+          interface_name: 'singbox-tun0',
+          address: ['172.19.0.1/30'],
+          dns_address: ['172.19.0.2'],
+          stack: 'system',
+          auto_route: true,
+          strict_route: true
+        }
+      ],
+      outbounds: [
+        {
+          type: 'vless',
+          tag: 'proxy-nl',
+          server: '203.0.113.10',
+          server_port: 443,
+          uuid: '00000000-0000-4000-8000-000000000001',
+          flow: 'xtls-rprx-vision',
+          tls: {
+            enabled: true,
+            server_name: 'www.mozilla.org',
+            utls: { enabled: true, fingerprint: 'firefox' },
+            reality: { enabled: true, public_key: 'TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000', short_id: 'a1b2c3d4' }
+          }
+        },
+        {
+          type: 'http',
+          tag: 'proxy-us',
+          server: '203.0.113.10',
+          server_port: 8080,
+          detour: 'proxy-nl'
+        },
+        { type: 'direct', tag: 'direct', domain_resolver: 'dns-direct' }
+      ],
+      route: {
+        auto_detect_interface: true,
+        default_domain_resolver: 'dns-direct',
+        find_process: true,
+        rules: [
+          { action: 'sniff' },
+          { protocol: 'dns', action: 'hijack-dns' },
+          { ip_cidr: ['172.19.0.2/32'], action: 'reject' },
+          { protocol: 'quic', action: 'reject' },
+          { ip_is_private: true, outbound: 'direct' },
+          { ip_cidr: ['224.0.0.0/4'], outbound: 'direct' },
+          // Pre-v2.0.4 dangling proxy-out duplicates + solo dangling rules:
+          { ip_cidr: ['149.154.160.0/20'], outbound: 'proxy-out' },
+          { ip_cidr: ['149.154.160.0/20'], outbound: 'proxy-nl' },
+          { domain_suffix: ['rutracker.org'], outbound: 'proxy-out' },
+          { domain_suffix: ['rutracker.org'], outbound: 'proxy-nl' },
+          { process_name: TORRENT_PROCESSES, outbound: 'direct' },
+          { domain_suffix: ['openai.com', 'claude.ai'], outbound: 'proxy-us' },
+          { domain_suffix: STREAMING_AND_AI_DOMAINS, outbound: 'proxy-out' },
+          { network: 'udp', port_range: ['19294:19344', '50000:50100'], outbound: 'proxy-out' }
+        ],
+        final: 'proxy-nl'
+      }
+    }
+
+    expect(migrateLegacyConfig(corruptedCascade)).toBe(true)
+
+    // Cascade DNS split (openai.com -> dns-us) must be preserved intact!
+    const dnsRules = (corruptedCascade.dns as any).rules as Record<string, unknown>[]
+    const aiDns = dnsRules.find(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('openai.com'))
+    expect(aiDns?.server).toBe('dns-us')
+    expect(aiDns?.domain_suffix).toEqual(['openai.com', 'claude.ai'])
+
+    // ZERO dangling proxy-out rules may survive
+    const routeRules = (corruptedCascade.route as any).rules as Record<string, unknown>[]
+    expect(routeRules.some(r => r.outbound === 'proxy-out')).toBe(false)
+
+    // Deduplicated Telegram, tracker, and healed solo Discord UDP rules all point to valid outbounds
+    expect(routeRules.filter(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('149.154.160.0/20'))).toHaveLength(1)
+    expect(routeRules.filter(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('rutracker.org'))).toHaveLength(1)
+    const discordUdp = routeRules.find(r => r.network === 'udp' && Array.isArray(r.port_range))
+    expect(discordUdp?.outbound).toBe('proxy-nl')
+    const aiRoute = routeRules.find(r => Array.isArray(r.domain_suffix) && (r.domain_suffix as string[]).includes('openai.com'))
+    expect(aiRoute?.outbound).toBe('proxy-us')
+
+    // Idempotent on second pass
+    expect(migrateLegacyConfig(corruptedCascade)).toBe(false)
+
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      const tmpPath = path.join(os.tmpdir(), `singbox-healed-cascade-${Date.now()}.json`)
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(corruptedCascade, null, 2), 'utf-8')
+        expect(() => execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })).not.toThrow()
+      } finally {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      }
+    }
   })
 
   it('should validate generated config using real sing-box binary if present', () => {

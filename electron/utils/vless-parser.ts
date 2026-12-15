@@ -10,6 +10,6 @@ export {
   DISCORD_VOICE_UDP_PORTS
 } from './parser/routing-rules'
 
-export { safeDecodeURIComponent, parseProxyUri, type ParsedProxyUri } from './parser/uri-parser'
+export { safeDecodeURIComponent, parseHysteria2PortRanges, parseHopInterval, parseProxyUri, type ParsedProxyUri } from './parser/uri-parser'
 export { buildSingBoxConfig, convertVlessToSingBoxConfig, convertProxyLinkToSingBoxConfig } from './parser/config-builder'
 export { patchConfigWithTorrentRouting, migrateLegacyConfig } from './parser/config-migrator'

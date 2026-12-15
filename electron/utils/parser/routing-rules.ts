@@ -1,4 +1,4 @@
-export const DEFAULT_REALITY_SNI = 'github.com'
+export const DEFAULT_REALITY_SNI = 'www.mozilla.org'
 export const DEFAULT_UTLS_FINGERPRINT = 'firefox'
 
 export const TELEGRAM_IP_CIDRS = [
