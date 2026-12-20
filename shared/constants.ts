@@ -8,4 +8,4 @@ export const DEFAULT_REAL_TIMEZONE = 'Tomsk Standard Time'
 export const FALLBACK_TIMEZONE = 'Tomsk Standard Time'
 
 export const STATUS_WATCHDOG_INTERVAL_MS = 5000
-export const DEFAULT_PING_TARGET = '203.0.113.10' // Amsterdam VPS endpoint
+export const DEFAULT_PING_TARGET = '1.1.1.1' // Fallback public ping target when no active profile is selected

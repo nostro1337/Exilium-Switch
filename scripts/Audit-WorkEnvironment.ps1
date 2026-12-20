@@ -10,7 +10,7 @@
     - Сессии удаленного доступа (RDP к домашнему ПК, AnyDesk, RustDesk, Parsec, TeamViewer)
     - Корпоративные прокси (WinINet, WinHTTP, PAC, WPAD, переменные окружения)
     - Установленные EDR/Антивирусы/DLP и сторонние VPN-адаптеры
-    - Тестирование связности с сервером Exilium (203.0.113.10:443, UDP 53, DoH, TLS Handshake)
+    - Тестирование связности с внешним VPS-сервером (если задан параметр -VpsIp), UDP 53, DoH, TLS Handshake
     - Формирование отчета (.md) и структурированных данных (.json)
 .NOTES
     Автор: Exilium Switch Team
@@ -19,9 +19,9 @@
 
 [CmdletBinding()]
 param(
-    [string]$VpsIp = "203.0.113.10",
+    [string]$VpsIp = "",
     [int]$VpsPort = 443,
-    [string]$DecoySni = "dl.google.com",
+    [string]$DecoySni = "www.mozilla.org",
     [string]$ReportOutputDir = "."
 )
 
@@ -439,9 +439,13 @@ if ($detectedVpns.Count -gt 0) {
 }
 
 # -------------------------------------------------------------
-# 9. СЕТЕВЫЕ ТЕСТЫ ДО СЕРВЕРА EXILIUM (203.0.113.10)
+# 9. СЕТЕВЫЕ ТЕСТЫ ДО ВНЕШНЕГО VPS-СЕРВЕРА (ОПЦИОНАЛЬНО)
 # -------------------------------------------------------------
-Write-Host "`n[9/9] Тестирование доступности сервера Exilium ($VpsIp`:$VpsPort)..." -ForegroundColor Yellow
+if ($VpsIp) {
+    Write-Host "`n[9/9] Тестирование доступности сервера ($VpsIp`:$VpsPort)..." -ForegroundColor Yellow
+} else {
+    Write-Host "`n[9/9] Сетевые тесты DNS/DoH (проверка VPS пропущена — передайте -VpsIp <IP>)..." -ForegroundColor Yellow
+}
 
 $netTests = [ordered]@{
     VpsTcpPortOpen   = $false
@@ -452,27 +456,29 @@ $netTests = [ordered]@{
     DoHOutboundOk    = $false
 }
 
-# A. Ping
-try {
-    $ping = Test-Connection -ComputerName $VpsIp -Count 1 -Quiet -ErrorAction SilentlyContinue
-    $netTests.VpsPingSuccess = [bool]$ping
-    if ($ping) {
-        $pingObj = Test-Connection -ComputerName $VpsIp -Count 1 -ErrorAction SilentlyContinue
-        $netTests.VpsPingLatencyMs = $pingObj.ResponseTime
-    }
-} catch {}
+if ($VpsIp) {
+    # A. Ping
+    try {
+        $ping = Test-Connection -ComputerName $VpsIp -Count 1 -Quiet -ErrorAction SilentlyContinue
+        $netTests.VpsPingSuccess = [bool]$ping
+        if ($ping) {
+            $pingObj = Test-Connection -ComputerName $VpsIp -Count 1 -ErrorAction SilentlyContinue
+            $netTests.VpsPingLatencyMs = $pingObj.ResponseTime
+        }
+    } catch {}
 
-# B. TCP Port Test (Timeout 2500ms)
-try {
-    $socket = New-Object System.Net.Sockets.TcpClient
-    $connect = $socket.BeginConnect($VpsIp, $VpsPort, $null, $null)
-    $success = $connect.AsyncWaitHandle.WaitOne(2500, $false)
-    if ($success -and $socket.Connected) {
-        $netTests.VpsTcpPortOpen = $true
-        $socket.EndConnect($connect)
-    }
-    $socket.Close()
-} catch {}
+    # B. TCP Port Test (Timeout 2500ms)
+    try {
+        $socket = New-Object System.Net.Sockets.TcpClient
+        $connect = $socket.BeginConnect($VpsIp, $VpsPort, $null, $null)
+        $success = $connect.AsyncWaitHandle.WaitOne(2500, $false)
+        if ($success -and $socket.Connected) {
+            $netTests.VpsTcpPortOpen = $true
+            $socket.EndConnect($connect)
+        }
+        $socket.Close()
+    } catch {}
+}
 
 # C. Outbound UDP 53 Test
 try {
@@ -507,34 +513,38 @@ try {
 } catch {}
 
 # E. TLS Handshake Check
-try {
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    $tcpConnect = $tcp.BeginConnect($VpsIp, $VpsPort, $null, $null)
-    if ($tcpConnect.AsyncWaitHandle.WaitOne(2500, $false) -and $tcp.Connected) {
-        $sslStream = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, {
-            param($sender, $cert, $chain, $errors)
-            return $true
-        })
-        $sslStream.AuthenticateAsClient($DecoySni)
-        if ($sslStream.IsAuthenticated) {
-            $netTests.TlsHandshakeOk = $true
+if ($VpsIp) {
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $tcpConnect = $tcp.BeginConnect($VpsIp, $VpsPort, $null, $null)
+        if ($tcpConnect.AsyncWaitHandle.WaitOne(2500, $false) -and $tcp.Connected) {
+            $sslStream = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, {
+                param($sender, $cert, $chain, $errors)
+                return $true
+            })
+            $sslStream.AuthenticateAsClient($DecoySni)
+            if ($sslStream.IsAuthenticated) {
+                $netTests.TlsHandshakeOk = $true
+            }
+            $sslStream.Close()
         }
-        $sslStream.Close()
-    }
-    $tcp.Close()
-} catch {}
+        $tcp.Close()
+    } catch {}
+}
 
 $AuditData["ConnectivityTests"] = $netTests
 
-$tcpStatus = if ($netTests.VpsTcpPortOpen) { "ОТКРЫТ [OK]" } else { "ЗАБЛОКИРОВАН [FAIL]" }
-$tcpColor  = if ($netTests.VpsTcpPortOpen) { "Green" } else { "Red" }
-$tlsStatus = if ($netTests.TlsHandshakeOk) { "УСПЕШНО [OK]" } else { "ОШИБКА ИЛИ DPI" }
-$tlsColor  = if ($netTests.TlsHandshakeOk) { "Green" } else { "Yellow" }
+$tcpStatus = if (-not $VpsIp) { "ПРОПУЩЕНО" } elseif ($netTests.VpsTcpPortOpen) { "ОТКРЫТ [OK]" } else { "ЗАБЛОКИРОВАН [FAIL]" }
+$tcpColor  = if (-not $VpsIp) { "Gray" } elseif ($netTests.VpsTcpPortOpen) { "Green" } else { "Red" }
+$tlsStatus = if (-not $VpsIp) { "ПРОПУЩЕНО" } elseif ($netTests.TlsHandshakeOk) { "УСПЕШНО [OK]" } else { "ОШИБКА ИЛИ DPI" }
+$tlsColor  = if (-not $VpsIp) { "Gray" } elseif ($netTests.TlsHandshakeOk) { "Green" } else { "Yellow" }
 $udpStatus = if ($netTests.Udp53OutboundOk) { "РАЗРЕШЕН [OK]" } else { "ЗАБЛОКИРОВАН" }
 $dohStatus = if ($netTests.DoHOutboundOk) { "РАЗРЕШЕН [OK]" } else { "НЕДОСТУПЕН" }
 
-Write-Host "  -> Прямой доступ TCP $VpsIp`:$VpsPort : $tcpStatus" -ForegroundColor $tcpColor
-Write-Host "  -> TLS Handshake (SNI: $DecoySni) : $tlsStatus" -ForegroundColor $tlsColor
+if ($VpsIp) {
+    Write-Host "  -> Прямой доступ TCP $VpsIp`:$VpsPort : $tcpStatus" -ForegroundColor $tcpColor
+    Write-Host "  -> TLS Handshake (SNI: $DecoySni) : $tlsStatus" -ForegroundColor $tlsColor
+}
 Write-Host "  -> Внешний UDP 53 (DNS)         : $udpStatus" -ForegroundColor Gray
 Write-Host "  -> Внешний DoH (HTTPS DNS)      : $dohStatus" -ForegroundColor Gray
 

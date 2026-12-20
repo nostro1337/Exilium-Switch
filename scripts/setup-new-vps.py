@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
 ================================================================================
-Exilium Switch - VPS #3 Auto-Provisioning & Full Synchronization Script
-Version: 2.0 (Updated 26.08.2026)
+Exilium Switch - Ubuntu VPS Auto-Provisioning & Kernel Tuning Script
 ================================================================================
 Features implemented:
-1. 2GB Swap Memory (swappiness=10, vfs_cache_pressure=50) for OOM prevention.
+1. Swap Memory (swappiness=10, vfs_cache_pressure=50) for OOM prevention.
 2. Kernel Network & VLESS Tuning (BBR + FQ, somaxconn=32768, 55k port pool,
    anti-bufferbloat notsent_lowat=16384, PMTU probing, 64MB socket buffers).
 3. System NOFILE limits (1,048,576 descriptors) in limits.d and systemd.
 4. NTP Time Synchronization (systemd-timesyncd).
-5. Fail2ban with sshd and 3x-ipl jails + admin whitelist (198.51.100.1).
+5. Fail2ban with sshd and 3x-ipl jails (+ optional admin IP whitelist).
 6. UFW disabled (Status: inactive) to prevent PMTU discovery & routing breakage.
 7. Disabling idle Docker & containerd to reclaim ~100MB of RAM.
 8. 3X-UI & Xray Policy Timeouts Optimization:
@@ -29,7 +28,7 @@ import paramiko
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-def setup_vps(ip, password, port=22):
+def setup_vps(ip, password, port=22, whitelist_ip=None):
     print(f"\n{'='*70}")
     print(f"🚀 EXILIUM SWITCH: STARTING FULL PROVISIONING FOR VPS: {ip}")
     print(f"{'='*70}\n")
@@ -126,7 +125,7 @@ net.ipv4.ip_forward = 1
 net.ipv6.conf.all.forwarding = 1
 EOF
 
-# B. VLESS Dedicated Overlay (100% parity with VPS #1)
+# B. VLESS Dedicated Overlay
 cat <<'EOF' > /etc/sysctl.d/99-vless-tuning.conf
 # VLESS and TCP Optimization
 net.core.somaxconn = 32768
@@ -169,13 +168,14 @@ timedatectl status | grep -E "synchronized|NTP"
     exec_remote(ntp_cmd, "4. Ensure NTP Precision Time Sync")
 
     # 5. Fail2ban
-    f2b_cmd = """
+    ignore_ips = "127.0.0.1/8 ::1" + (f" {whitelist_ip}" if whitelist_ip else "")
+    f2b_cmd = f"""
 if ! dpkg -l | grep -q fail2ban; then
     apt-get update -qq && apt-get install -y -qq fail2ban >/dev/null 2>&1
 fi
 cat <<'EOF' > /etc/fail2ban/jail.local
 [DEFAULT]
-ignoreip = 127.0.0.1/8 ::1 198.51.100.1
+ignoreip = {ignore_ips}
 bantime = 1h
 findtime = 10m
 maxretry = 10
@@ -328,15 +328,16 @@ systemctl is-active x-ui
 """
     exec_remote(verify_cmd, "9. Final Diagnostics & System Status")
 
-    print(f"\n🎉 SUCCESS: VPS {ip} is now 100% provisioned, optimized, and completely identical to VPS #1!")
+    print(f"\nSUCCESS: VPS {ip} has been provisioned and tuned.")
     client.close()
     return True
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python setup-new-vps.py <IP> <PASSWORD> [PORT]")
+        print("Usage: python setup-new-vps.py <IP> <PASSWORD> [PORT] [WHITELIST_IP]")
         sys.exit(1)
     ip_arg = sys.argv[1]
     pass_arg = sys.argv[2]
     port_arg = int(sys.argv[3]) if len(sys.argv) > 3 else 22
-    setup_vps(ip_arg, pass_arg, port_arg)
+    whitelist_arg = sys.argv[4] if len(sys.argv) > 4 else None
+    setup_vps(ip_arg, pass_arg, port_arg, whitelist_arg)

@@ -64,7 +64,7 @@ export class ProfileService {
       return metaMode
     }
     const lower = id.toLowerCase()
-    if (lower.includes('office') || lower.includes('corp')) {
+    if (lower.includes('office') || lower.includes('corp') || lower.includes('work')) {
       return 'office'
     }
     return 'home'

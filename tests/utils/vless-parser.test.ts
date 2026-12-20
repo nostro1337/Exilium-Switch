@@ -113,7 +113,11 @@ describe('VLESS Parser & Config Generator Engine', () => {
   })
 
   it('should generate Office Mode config with corporate DNS & split tunneling', () => {
-    const { config, name } = convertVlessToSingBoxConfig(sampleVlessReality, 'office')
+    const { config, name } = convertVlessToSingBoxConfig(sampleVlessReality, 'office', {
+      corpDnsServers: ['10.10.0.10', '10.10.0.11'],
+      corpDomainSuffixes: ['corp.local', 'local'],
+      corpCidrs: ['10.10.0.0/24']
+    })
 
     expect(name).toBe('NL-Amsterdam-Fast')
 
@@ -122,7 +126,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
 
     const dnsServers = dns.servers as Record<string, unknown>[]
     expect(dnsServers.some(s => s.tag === 'dns-corp-primary' && s.server === '10.10.0.10')).toBe(true)
-    expect(dnsServers.some(s => s.tag === 'dns-corp-backup' && s.server === '10.10.0.11')).toBe(true)
+    expect(dnsServers.some(s => s.tag === 'dns-corp-backup-1' && s.server === '10.10.0.11')).toBe(true)
     const dnsRules = dns.rules as Record<string, unknown>[]
     expect(dnsRules.some(r => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('corp.local') && r.server === 'dns-corp-primary')).toBe(true)
     expect(dnsRules.some(r => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('ru') && r.server === 'dns-direct')).toBe(true)
@@ -130,10 +134,28 @@ describe('VLESS Parser & Config Generator Engine', () => {
     const route = config.route as Record<string, unknown>
     const rules = route.rules as Record<string, unknown>[]
 
-    // Verify corporate subnet route rule
+    // Verify corporate domain and subnet route rules
     const corpRule = rules.find(r => Array.isArray(r.domain_suffix) && r.domain_suffix.includes('corp.local'))
     expect(corpRule).toBeDefined()
     expect(corpRule?.outbound).toBe('direct')
+
+    // Also verify default Office Mode without explicit options uses local OS resolver and passes sing-box check
+    const { config: defaultOffice } = convertVlessToSingBoxConfig(sampleVlessReality, 'office')
+    const defaultDnsServers = (defaultOffice.dns as Record<string, unknown>).servers as Record<string, unknown>[]
+    expect(defaultDnsServers.some(s => s.tag === 'dns-corp-local' && s.type === 'local')).toBe(true)
+
+    const exePath = path.resolve(process.cwd(), 'sing-box/sing-box.exe')
+    if (fs.existsSync(exePath)) {
+      const tmpPath = path.join(os.tmpdir(), `singbox-office-${Date.now()}.json`)
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(defaultOffice, null, 2), 'utf-8')
+        expect(() => {
+          execFileSync(exePath, ['check', '-c', tmpPath], { stdio: 'pipe' })
+        }).not.toThrow()
+      } finally {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      }
+    }
   })
 
   it('should support raw % characters in profile fragment without throwing URIError', () => {
@@ -490,7 +512,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
     const realityOut = outbounds[0]
     const tls = realityOut.tls as Record<string, unknown>
     const reality = tls.reality as Record<string, unknown>
-    // Custom valid SNI (dl.google.com) is preserved; deprecated RU SNIs (example.org) migrate to github.com
+    // Custom valid SNI (dl.google.com) is preserved; missing SNI falls back to DEFAULT_REALITY_SNI
     expect(tls.server_name).toBe('dl.google.com')
     expect(realityOut.tcp_fast_open).toBe(false)
     expect(realityOut.tcp_keep_alive).toBe('30s')
@@ -524,8 +546,8 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(changed2).toBe(false)
   })
 
-  it('should migrate deprecated example.org Reality SNI on 203.0.113.10 to www.mozilla.org', () => {
-    const oldExampleConfig: Record<string, unknown> = {
+  it('should set default Reality SNI when server_name is empty and enforce firefox uTLS', () => {
+    const oldRealityConfig: Record<string, unknown> = {
       log: { level: 'info', timestamp: true },
       outbounds: [
         {
@@ -534,7 +556,6 @@ describe('VLESS Parser & Config Generator Engine', () => {
           tcp_fast_open: true,
           tls: {
             enabled: true,
-            server_name: 'example.org',
             reality: {
               enabled: true,
               public_key: 'TEST_PUBLIC_KEY_PLACEHOLDER_000000000000000',
@@ -544,13 +565,14 @@ describe('VLESS Parser & Config Generator Engine', () => {
         }
       ]
     }
-    const changed = migrateLegacyConfig(oldExampleConfig)
+    const changed = migrateLegacyConfig(oldRealityConfig)
     expect(changed).toBe(true)
-    expect((oldExampleConfig.log as any).level).toBe('warn')
-    expect((oldExampleConfig.outbounds as any[])[0].tls.server_name).toBe('www.mozilla.org')
-    expect((oldExampleConfig.outbounds as any[])[0].tls.utls.fingerprint).toBe('firefox')
-    expect((oldExampleConfig.outbounds as any[])[0].tcp_fast_open).toBe(false)
-    expect(migrateLegacyConfig(oldExampleConfig)).toBe(false)
+    expect((oldRealityConfig.log as any).level).toBe('warn')
+    expect((oldRealityConfig.outbounds as any[])[0].tls.server_name).toBe('www.mozilla.org')
+    expect((oldRealityConfig.outbounds as any[])[0].tls.utls.fingerprint).toBe('firefox')
+    expect((oldRealityConfig.outbounds as any[])[0].tcp_fast_open).toBe(false)
+    expect((oldRealityConfig.outbounds as any[])[0].flow).toBe('xtls-rprx-vision')
+    expect(migrateLegacyConfig(oldRealityConfig)).toBe(false)
   })
 
   it('should migrate chrome uTLS fingerprint to firefox on third-party Reality servers and move Telegram CIDRs above RU direct', () => {
@@ -714,17 +736,16 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(migrateLegacyConfig(legacyWsTls)).toBe(false)
   })
 
-  it('should preserve custom user Reality public_key on 203.0.113.10 while migrating retired short_id', () => {
+  it('should preserve custom user Reality public_key and short_id during migration', () => {
     const customKeyConfig: Record<string, unknown> = {
       outbounds: [
         {
           type: 'vless',
           server: '203.0.113.10',
           tls: {
-            server_name: 'example.org',
             reality: {
               public_key: 'my-custom-rotated-key',
-              short_id: 'a1b2c3d4'
+              short_id: 'abcd1234'
             }
           }
         }
@@ -734,7 +755,7 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(changed).toBe(true)
     const tls = (customKeyConfig.outbounds as any[])[0].tls
     expect(tls.server_name).toBe('www.mozilla.org')
-    expect(tls.reality.short_id).toBe('a1b2c3d4')
+    expect(tls.reality.short_id).toBe('abcd1234')
     // Must not clobber user's own rotated Reality public_key
     expect(tls.reality.public_key).toBe('my-custom-rotated-key')
   })

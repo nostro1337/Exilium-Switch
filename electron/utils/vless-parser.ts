@@ -11,5 +11,5 @@ export {
 } from './parser/routing-rules'
 
 export { safeDecodeURIComponent, parseHysteria2PortRanges, parseHopInterval, parseProxyUri, type ParsedProxyUri } from './parser/uri-parser'
-export { buildSingBoxConfig, convertVlessToSingBoxConfig, convertProxyLinkToSingBoxConfig } from './parser/config-builder'
+export { buildSingBoxConfig, convertVlessToSingBoxConfig, convertProxyLinkToSingBoxConfig, type OfficeNetworkOptions } from './parser/config-builder'
 export { patchConfigWithTorrentRouting, migrateLegacyConfig } from './parser/config-migrator'

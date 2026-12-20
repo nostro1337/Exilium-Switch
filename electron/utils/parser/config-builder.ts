@@ -10,10 +10,19 @@ import {
 } from './routing-rules'
 import { parseProxyUri } from './uri-parser'
 
+export interface OfficeNetworkOptions {
+  corpDnsServers?: string[]
+  corpDomainSuffixes?: string[]
+  corpCidrs?: string[]
+}
+
+const DEFAULT_OFFICE_DOMAIN_SUFFIXES = ['local', 'lan', 'corp', 'internal', 'intranet']
+
 export function buildSingBoxConfig(
   proxyOutbound: Record<string, unknown>,
   server: string,
-  mode: AppMode = 'home'
+  mode: AppMode = 'home',
+  officeOptions?: OfficeNetworkOptions
 ): Record<string, unknown> {
   const isOffice = mode === 'office'
   const isIpv4Address = /^(\d{1,3}\.){3}\d{1,3}$/.test(server)
@@ -26,16 +35,34 @@ export function buildSingBoxConfig(
 
   const dnsServers: Record<string, unknown>[] = []
   const dnsRules: Record<string, unknown>[] = []
+  const corpSuffixes =
+    officeOptions?.corpDomainSuffixes && officeOptions.corpDomainSuffixes.length > 0
+      ? officeOptions.corpDomainSuffixes
+      : DEFAULT_OFFICE_DOMAIN_SUFFIXES
 
   if (isOffice) {
-    dnsServers.push(
-      { tag: 'dns-corp-primary', type: 'udp', server: '10.10.0.10', server_port: 53, detour: 'direct' },
-      { tag: 'dns-corp-backup', type: 'udp', server: '10.10.0.11', server_port: 53, detour: 'direct' }
-    )
-    dnsRules.push({
-      domain_suffix: ['corp.local', 'local'],
-      server: 'dns-corp-primary'
-    })
+    const corpDns = (officeOptions?.corpDnsServers || []).filter(Boolean)
+    if (corpDns.length > 0) {
+      corpDns.forEach((dnsIp, idx) => {
+        dnsServers.push({
+          tag: idx === 0 ? 'dns-corp-primary' : `dns-corp-backup-${idx}`,
+          type: 'udp',
+          server: dnsIp,
+          server_port: 53,
+          detour: 'direct'
+        })
+      })
+      dnsRules.push({
+        domain_suffix: corpSuffixes,
+        server: 'dns-corp-primary'
+      })
+    } else {
+      dnsServers.push({ tag: 'dns-corp-local', type: 'local' })
+      dnsRules.push({
+        domain_suffix: corpSuffixes,
+        server: 'dns-corp-local'
+      })
+    }
   }
 
   dnsServers.push(
@@ -60,18 +87,15 @@ export function buildSingBoxConfig(
   ]
 
   if (isOffice) {
+    if (officeOptions?.corpCidrs && officeOptions.corpCidrs.length > 0) {
+      routeRules.push({
+        ip_cidr: officeOptions.corpCidrs,
+        outbound: 'direct'
+      })
+    }
     routeRules.push(
       {
-        ip_cidr: [
-          '10.10.0.0/24',
-          '10.10.0.1/32',
-          '10.10.0.11/32',
-          '10.10.0.10/32'
-        ],
-        outbound: 'direct'
-      },
-      {
-        domain_suffix: ['corp.local', 'local'],
+        domain_suffix: corpSuffixes,
         outbound: 'direct'
       },
       {
@@ -137,10 +161,11 @@ export function buildSingBoxConfig(
 
 export function convertVlessToSingBoxConfig(
   vlessUrl: string,
-  mode: AppMode = 'home'
+  mode: AppMode = 'home',
+  officeOptions?: OfficeNetworkOptions
 ): { config: Record<string, unknown>; name: string } {
   const { baseName, server, outbound } = parseProxyUri(vlessUrl)
-  const config = buildSingBoxConfig(outbound, server, mode)
+  const config = buildSingBoxConfig(outbound, server, mode, officeOptions)
   return { config, name: baseName }
 }
 

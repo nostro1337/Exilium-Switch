@@ -419,19 +419,14 @@ export function migrateLegacyConfig(config: Record<string, unknown>): boolean {
         }
       }
 
-      // Migrate deprecated Russian SNI targets on user's known Amsterdam VPS (without clobbering arbitrary custom keys)
-      if (outbound.type === 'vless' && outbound.server === '203.0.113.10') {
+      // Ensure VLESS REALITY outbounds have a valid SNI fallback and vision flow for raw TCP
+      if (outbound.type === 'vless') {
         const tls = outbound.tls as Record<string, unknown> | undefined
         if (tls && typeof tls === 'object') {
           const reality = tls.reality as Record<string, unknown> | undefined
           if (reality && typeof reality === 'object') {
-            if (!tls.server_name || tls.server_name === 'example.org' || tls.server_name === 'example.net') {
+            if (!tls.server_name) {
               tls.server_name = DEFAULT_REALITY_SNI
-              changed = true
-            }
-            // Migrate only the known legacy retired short_id (never clobber custom user-configured short_ids)
-            if (reality.short_id === 'a1b2c3d4') {
-              reality.short_id = 'a1b2c3d4'
               changed = true
             }
             if (!outbound.flow && !outbound.transport) {

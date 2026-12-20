@@ -137,7 +137,6 @@ describe('ProfileService Security (Path Traversal), Isolation & Pure Read', () =
           server: '203.0.113.10',
           domain_strategy: 'ipv4_only',
           tls: {
-            server_name: 'example.org',
             reality: { short_id: 'a1b2c3d4' }
           }
         },
@@ -160,5 +159,6 @@ describe('ProfileService Security (Path Traversal), Isolation & Pure Read', () =
     expect(diskContent.outbounds[0].domain_strategy).toBeUndefined()
     expect(diskContent.outbounds[0].tls.server_name).toBe('www.mozilla.org')
     expect(diskContent.outbounds[0].tls.reality.short_id).toBe('a1b2c3d4')
+    expect(diskContent.outbounds[0].flow).toBe('xtls-rprx-vision')
   })
 })

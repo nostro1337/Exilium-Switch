@@ -23,4 +23,4 @@ description: Сетевая безопасность, инвариант Zero-Ne
 
 ## 2.3. Защитное программирование (Defensive Electron Interop)
 - **Проверка уничтожения окон:** Перед отправкой IPC-событий в `webContents.send()` или вызовом методов окна обязательно проверять `if (mainWindow && !mainWindow.isDestroyed())`.
-- **Безопасные системные пути:** Использовать утилиты из [electron/utils/paths.ts](./electron/utils/paths.ts) с резервными путями `getAppDataDir()` и `ensureCachedIcons()` для работы в headless-режиме, во время тестирования и в сборках инсталлятора.
+- **Безопасные системные пути:** Использовать утилиты из [electron/utils/paths.ts](../../electron/utils/paths.ts) с резервными путями `getAppDataDir()` и `ensureCachedIcons()` для работы в headless-режиме, во время тестирования и в сборках инсталлятора.
