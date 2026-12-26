@@ -418,6 +418,11 @@ export class ZapretService {
       )
     )
 
+    // Unload idle WinDivert kernel driver for clean coexistence after packet filter processes exit
+    try {
+      await execFileAsync('sc.exe', ['stop', 'WinDivert'], { timeout: 2000 })
+    } catch {}
+
     try {
       await runPowerShell(
         `

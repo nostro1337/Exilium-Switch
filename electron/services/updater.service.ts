@@ -159,7 +159,8 @@ export class UpdaterService {
   }
 
   public formatFriendlyError(rawError: string): string {
-    const lower = (rawError || '').toLowerCase()
+    const text = rawError || ''
+    const lower = text.toLowerCase()
     if (
       lower.includes('timed') ||
       lower.includes('err_connection_timed_out') ||
@@ -172,7 +173,19 @@ export class UpdaterService {
     ) {
       return 'Не удалось подключиться к серверу обновлений. Включите VPN и повторите попытку.'
     }
-    return rawError
+    if (
+      lower.includes('404') ||
+      lower.includes('releases.atom') ||
+      lower.includes('cannot find latest') ||
+      lower.includes('no published versions on github')
+    ) {
+      return 'Релизы обновлений на GitHub не найдены (HTTP 404).'
+    }
+    const headersIdx = text.search(/\bHeaders:\s*\{/i)
+    if (headersIdx !== -1) {
+      return text.slice(0, headersIdx).trim() || 'Ошибка HTTP при проверке обновлений.'
+    }
+    return text
   }
 
   public async checkForUpdates(): Promise<{ success: boolean; updateAvailable?: boolean; version?: string; error?: string }> {

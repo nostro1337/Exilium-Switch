@@ -59,6 +59,18 @@ describe('UpdaterService GitHub Releases Manager', () => {
     expect(timeoutMsg).toContain('VPN')
     expect(timeoutMsg).not.toContain('Resident Shield')
 
+    const notFoundMsg = updaterService.formatFriendlyError(
+      'HttpError: 404 "method: GET url: https://github.com/nostro1337/Exilium-Switch/releases.atom"\nHeaders: {"set-cookie":["_gh_sess=secret"]}'
+    )
+    expect(notFoundMsg).toContain('HTTP 404')
+    expect(notFoundMsg).not.toContain('set-cookie')
+
+    const httpWithHeadersMsg = updaterService.formatFriendlyError(
+      'HttpError: 500 Internal Server Error\nHeaders: {"set-cookie":["_gh_sess=secret"]}'
+    )
+    expect(httpWithHeadersMsg).toBe('HttpError: 500 Internal Server Error')
+    expect(httpWithHeadersMsg).not.toContain('set-cookie')
+
     const normalMsg = updaterService.formatFriendlyError('Some other error')
     expect(normalMsg).toBe('Some other error')
   })

@@ -166,6 +166,7 @@ describe('ZapretService Security & Coexistence Suite', () => {
     const paused = await zapretService.pauseZapretIfRunning()
     expect(paused).toBe(true)
     expect(SettingsService.getInstance().loadSettings().wasZapretActive).toBe(true)
+    expect(execModule.execFileAsync).toHaveBeenCalledWith('sc.exe', ['stop', 'WinDivert'], { timeout: 2000 })
   })
 
   it('should not pause zapret if coexistWithZapret is false', async () => {

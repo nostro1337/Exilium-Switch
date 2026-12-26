@@ -82,8 +82,8 @@ export function buildSingBoxConfig(
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' },
     { ip_cidr: ['172.19.0.2/32'], action: 'reject' },
-    { protocol: 'quic', action: 'reject' },
-    routeDirectRule
+    routeDirectRule,
+    { protocol: 'quic', action: 'reject' }
   ]
 
   if (isOffice) {

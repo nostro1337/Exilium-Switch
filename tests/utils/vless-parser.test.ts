@@ -64,6 +64,11 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(routeRules.some(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('172.19.0.2/32') && r.action === 'reject')).toBe(true)
     expect(routeRules.some(r => r.port === 53 && r.action === 'hijack-dns')).toBe(false)
     expect(routeRules.some(r => r.protocol === 'quic' && r.action === 'reject')).toBe(true)
+    const directServerIdx = routeRules.findIndex(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('203.0.113.10/32') && r.outbound === 'direct')
+    const quicRejectIdx = routeRules.findIndex(r => r.protocol === 'quic' && r.action === 'reject')
+    expect(directServerIdx).toBeGreaterThan(-1)
+    expect(quicRejectIdx).toBeGreaterThan(-1)
+    expect(directServerIdx).toBeLessThan(quicRejectIdx)
     const inbounds = config.inbounds as Record<string, unknown>[]
     expect(inbounds[0].dns_address).toEqual(['172.19.0.2'])
     const tgIdx = routeRules.findIndex(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('149.154.160.0/20') && r.outbound === 'proxy-out')
@@ -95,6 +100,11 @@ describe('VLESS Parser & Config Generator Engine', () => {
     expect(routeRules.some(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('172.19.0.2/32') && r.action === 'reject')).toBe(true)
     expect(routeRules.some(r => r.port === 53 && r.action === 'hijack-dns')).toBe(false)
     expect(routeRules.some(r => r.protocol === 'quic' && r.action === 'reject')).toBe(true)
+    const directServerIdx = routeRules.findIndex(r => Array.isArray(r.ip_cidr) && (r.ip_cidr as string[]).includes('203.0.113.10/32') && r.outbound === 'direct')
+    const quicRejectIdx = routeRules.findIndex(r => r.protocol === 'quic' && r.action === 'reject')
+    expect(directServerIdx).toBeGreaterThan(-1)
+    expect(quicRejectIdx).toBeGreaterThan(-1)
+    expect(directServerIdx).toBeLessThan(quicRejectIdx)
     const inbounds = config.inbounds as Record<string, unknown>[]
     expect(inbounds[0].dns_address).toEqual(['172.19.0.2'])
 
