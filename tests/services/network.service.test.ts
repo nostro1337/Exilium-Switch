@@ -51,18 +51,37 @@ Enabled        Connected      Dedicated        wintun
     expect(adapters).toEqual(['Ethernet', 'Ethernet 2', 'Wi-Fi'])
   })
 
-  it('should query adapter DNS configurations (DHCP vs Static)', async () => {
-    vi.spyOn(execModule, 'runPowerShell').mockResolvedValueOnce(
-      JSON.stringify([
-        { interfaceAlias: 'Ethernet', isDhcp: false, serverAddresses: ['10.10.0.10', '10.10.0.11'] },
-        { interfaceAlias: 'Wi-Fi', isDhcp: true, serverAddresses: ['192.168.1.1'] }
-      ])
-    )
+  it('should query adapter DNS configurations via fast netsh path for ASCII adapters (DHCP and Static)', async () => {
+    vi.spyOn(execModule, 'execFileAsync')
+      .mockResolvedValueOnce({
+        stdout: 'Настройка интерфейса "Ethernet"\r\n    DNS-серверы с настройкой через DHCP:  192.168.0.1\r\n',
+        stderr: ''
+      })
+      .mockResolvedValueOnce({
+        stdout: 'Configuration for interface "Wi-Fi"\r\n    Statically Configured DNS Servers:    10.10.0.10\r\n                                          10.10.0.11\r\n',
+        stderr: ''
+      })
 
     const configs = await networkService.getAdapterDnsConfigs(['Ethernet', 'Wi-Fi'])
     expect(configs).toEqual([
+      { interfaceAlias: 'Ethernet', isDhcp: true, serverAddresses: ['192.168.0.1'] },
+      { interfaceAlias: 'Wi-Fi', isDhcp: false, serverAddresses: ['10.10.0.10', '10.10.0.11'] }
+    ])
+  })
+
+  it('should query adapter DNS configurations via UTF-8 PowerShell fallback when netsh fails or adapter is Cyrillic', async () => {
+    vi.spyOn(execModule, 'execFileAsync').mockRejectedValue(new Error('netsh unavailable'))
+    vi.spyOn(execModule, 'runPowerShell').mockResolvedValueOnce(
+      JSON.stringify([
+        { interfaceAlias: 'Ethernet', isDhcp: false, serverAddresses: ['10.10.0.10', '10.10.0.11'] },
+        { interfaceAlias: 'Беспроводная сеть', isDhcp: true, serverAddresses: ['192.168.1.1'] }
+      ])
+    )
+
+    const configs = await networkService.getAdapterDnsConfigs(['Ethernet', 'Беспроводная сеть'])
+    expect(configs).toEqual([
       { interfaceAlias: 'Ethernet', isDhcp: false, serverAddresses: ['10.10.0.10', '10.10.0.11'] },
-      { interfaceAlias: 'Wi-Fi', isDhcp: true, serverAddresses: ['192.168.1.1'] }
+      { interfaceAlias: 'Беспроводная сеть', isDhcp: true, serverAddresses: ['192.168.1.1'] }
     ])
   })
 

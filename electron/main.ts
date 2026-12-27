@@ -18,6 +18,7 @@ import { SettingsService } from './services/settings.service'
 import { ProfileService } from './services/profile.service'
 import { SpeedtestService } from './services/speedtest.service'
 import { ResidentShieldService } from './services/resident-shield.service'
+import { NetworkService } from './services/network.service'
 import { ensureCachedIcons, isDevBuild } from './utils/paths'
 import { registerAllIpcHandlers } from './ipc'
 import { IPC_CHANNELS } from '../shared/ipc-channels'
@@ -123,6 +124,9 @@ if (!gotTheLock) {
 
     // 2. Explicit one-time profile migration on startup (never inside read-only getProfiles)
     ProfileService.getInstance().migrateAllProfiles()
+
+    // 2.5. Background warmup of physical network adapter cache so first Home-mode toggle is instant
+    void NetworkService.getInstance().getPhysicalAdapters().catch(() => {})
 
     // 3. Windows Integration & Notification Setup
     const notifService = NotificationService.getInstance()

@@ -12,7 +12,7 @@ export class NetworkService {
   private static instance: NetworkService
   private physicalAdaptersCache: string[] | null = null
   private lastAdapterScan = 0
-  private readonly adapterCacheTtl = 60000 // 1 minute
+  private readonly adapterCacheTtl = 300000 // 5 minutes (warmed on startup, refreshed on audit/clear)
   private lastTunnelStartTime = 0
 
   private constructor() {}
@@ -128,9 +128,42 @@ export class NetworkService {
 
   /**
    * Read current IPv4 DNS settings (DHCP vs Static) for each adapter before Resident Shield modifies them.
+   * Uses fast native netsh (~50ms) for ASCII adapter names with automatic UTF-8 PowerShell fallback.
    */
   public async getAdapterDnsConfigs(adapters: string[]): Promise<SavedAdapterDns[]> {
     if (!adapters.length) return []
+
+    const allAscii = adapters.every(name => /^[\x20-\x7E]+$/.test(name))
+    if (allAscii) {
+      try {
+        const netshResults = await Promise.all(
+          adapters.map(async (alias): Promise<SavedAdapterDns | null> => {
+            try {
+              const { stdout } = await execFileAsync(
+                'netsh.exe',
+                ['interface', 'ipv4', 'show', 'dnsservers', `name=${alias}`],
+                { timeout: 3000 }
+              )
+              if (!stdout || !stdout.trim()) return null
+              const isDhcp = /\bDHCP\b/i.test(stdout)
+              const ipv4Matches = stdout.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || []
+              const serverAddresses = Array.from(new Set(ipv4Matches))
+              // Require either explicit DHCP marker or at least one IPv4 / DNS header to confirm valid output
+              if (!isDhcp && serverAddresses.length === 0 && !/DNS/i.test(stdout)) {
+                return null
+              }
+              return { interfaceAlias: alias, isDhcp, serverAddresses }
+            } catch {
+              return null
+            }
+          })
+        )
+        const valid = netshResults.filter((r): r is SavedAdapterDns => r !== null)
+        if (valid.length === adapters.length) {
+          return valid
+        }
+      } catch {}
+    }
 
     try {
       const encodedAdapters = Buffer.from(JSON.stringify(adapters), 'utf8').toString('base64')
@@ -181,12 +214,10 @@ export class NetworkService {
     if (process.env.VITEST || process.env.NODE_ENV === 'test') {
       return
     }
-    try {
-      await execFileAsync('ipconfig.exe', ['/flushdns'], { timeout: 5000 })
-    } catch {}
-    try {
-      await execFileAsync('nbtstat.exe', ['-R'], { timeout: 5000 })
-    } catch {}
+    await Promise.all([
+      execFileAsync('ipconfig.exe', ['/flushdns'], { timeout: 5000 }).catch(() => {}),
+      execFileAsync('nbtstat.exe', ['-R'], { timeout: 5000 }).catch(() => {})
+    ])
   }
 
   public resolveActiveServerTarget(): { host: string; port: number } {

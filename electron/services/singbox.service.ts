@@ -426,12 +426,14 @@ export class SingBoxService {
         )
 
         if (!isOffice) {
-          await residentService.enableResidentMode(targetFakeZone, settings.realZone)
+          await Promise.all([
+            residentService.enableResidentMode(targetFakeZone, settings.realZone),
+            ZapretService.getInstance().pauseZapretIfRunning()
+          ])
         } else {
           logService.addLog('Режим «Офис»: корпоративная сеть и локальные адреса работают напрямую.', 'info', 'security')
+          await ZapretService.getInstance().pauseZapretIfRunning()
         }
-
-        await ZapretService.getInstance().pauseZapretIfRunning()
 
         const started = await this.start()
         if (started) {
@@ -453,10 +455,10 @@ export class SingBoxService {
         } else {
           stateMachine.setState('error')
           logService.addLog('Не удалось установить соединение — выполняем откат настроек.', 'error')
-          if (!isOffice) {
-            await residentService.disableResidentMode(settings.realZone)
-          }
-          await ZapretService.getInstance().resumeZapretIfPaused()
+          await Promise.all([
+            !isOffice ? residentService.disableResidentMode(settings.realZone) : Promise.resolve(),
+            ZapretService.getInstance().resumeZapretIfPaused()
+          ])
           notifService.showNotification('Не удалось подключиться', 'Проверьте выбранный профиль или запустите «Диагностику устройства».', true)
           return { success: false, isRunning: false, error: 'sing-box start failed' }
         }
@@ -465,11 +467,12 @@ export class SingBoxService {
         logService.addLog('Отключение VPN...', 'info', 'system')
         await this.stop()
 
-        if (!isOffice || residentService.isResidentActive()) {
-          await residentService.disableResidentMode(settings.realZone)
-        }
-
-        await ZapretService.getInstance().resumeZapretIfPaused()
+        await Promise.all([
+          !isOffice || residentService.isResidentActive()
+            ? residentService.disableResidentMode(settings.realZone)
+            : Promise.resolve(),
+          ZapretService.getInstance().resumeZapretIfPaused()
+        ])
 
         stateMachine.setState('disconnected')
         logService.addLog('VPN отключён. Обычное соединение восстановлено.', 'info', 'system')

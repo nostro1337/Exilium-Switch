@@ -101,43 +101,30 @@ export class ResidentShieldService {
     const logService = LogService.getInstance()
     logService.writeTechnicalLog('Disabling Windows geolocation service (lfsvc) and ConsentStore...', 'info', 'security')
     try {
-      try {
-        await execFileAsync('reg.exe', [
+      await Promise.all([
+        execFileAsync('reg.exe', [
           'add',
           'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location',
           '/v', 'Value',
           '/t', 'REG_SZ',
           '/d', 'Deny',
           '/f'
-        ], { timeout: 5000 })
-      } catch {}
-
-      try {
-        await execFileAsync('reg.exe', [
+        ], { timeout: 5000 }).catch(() => {}),
+        execFileAsync('reg.exe', [
           'add',
           'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location',
           '/v', 'Value',
           '/t', 'REG_SZ',
           '/d', 'Deny',
           '/f'
-        ], { timeout: 5000 })
-      } catch {}
-
-      try {
-        await execFileAsync('sc.exe', ['config', 'lfsvc', 'start=', 'disabled'], { timeout: 5000 })
-      } catch {
-        try {
-          await runPowerShell('Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue', 8000)
-        } catch {}
-      }
-
-      try {
-        await execFileAsync('sc.exe', ['stop', 'lfsvc'], { timeout: 5000 })
-      } catch {
-        try {
-          await runPowerShell('Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue', 8000)
-        } catch {}
-      }
+        ], { timeout: 5000 }).catch(() => {}),
+        execFileAsync('sc.exe', ['config', 'lfsvc', 'start=', 'disabled'], { timeout: 5000 }).catch(() =>
+          runPowerShell('Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue', 8000).catch(() => {})
+        ),
+        execFileAsync('sc.exe', ['stop', 'lfsvc'], { timeout: 5000 }).catch(() =>
+          runPowerShell('Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue', 8000).catch(() => {})
+        )
+      ])
 
       logService.addLog('Геолокация Windows отключена.', 'success', 'security')
       return true
@@ -152,39 +139,32 @@ export class ResidentShieldService {
     const logService = LogService.getInstance()
     logService.writeTechnicalLog('Restoring Windows geolocation service (lfsvc)...', 'info', 'security')
     try {
-      try {
-        await execFileAsync('reg.exe', [
+      await Promise.all([
+        execFileAsync('reg.exe', [
           'add',
           'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location',
           '/v', 'Value',
           '/t', 'REG_SZ',
           '/d', 'Allow',
           '/f'
-        ], { timeout: 5000 })
-      } catch {}
-
-      try {
-        await execFileAsync('reg.exe', [
+        ], { timeout: 5000 }).catch(() => {}),
+        execFileAsync('reg.exe', [
           'add',
           'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location',
           '/v', 'Value',
           '/t', 'REG_SZ',
           '/d', 'Allow',
           '/f'
-        ], { timeout: 5000 })
-      } catch {}
-
-      try {
-        await execFileAsync('sc.exe', ['config', 'lfsvc', 'start=', 'demand'], { timeout: 5000 })
-      } catch {
-        try {
-          await runPowerShell('Set-Service -Name lfsvc -StartupType Manual -ErrorAction SilentlyContinue', 8000)
-        } catch {}
-      }
-
-      try {
-        await execFileAsync('sc.exe', ['start', 'lfsvc'], { timeout: 5000 })
-      } catch {}
+        ], { timeout: 5000 }).catch(() => {}),
+        (async () => {
+          try {
+            await execFileAsync('sc.exe', ['config', 'lfsvc', 'start=', 'demand'], { timeout: 5000 })
+          } catch {
+            await runPowerShell('Set-Service -Name lfsvc -StartupType Manual -ErrorAction SilentlyContinue', 8000).catch(() => {})
+          }
+          await execFileAsync('sc.exe', ['start', 'lfsvc'], { timeout: 5000 }).catch(() => {})
+        })()
+      ])
 
       logService.addLog('Геолокация Windows восстановлена.', 'success', 'security')
       return true
@@ -198,12 +178,58 @@ export class ResidentShieldService {
   // ============================================================
   // Dynamic Physical Adapter Discovery & Anti-Leak Lockdown
   // ============================================================
+  private async applyAdapterDnsLockdown(adapters: string[]): Promise<void> {
+    if (!adapters.length) return
+
+    const asciiAdapters = adapters.filter(name => /^[\x20-\x7E]+$/.test(name))
+    const fallbackAdapters = adapters.filter(name => !/^[\x20-\x7E]+$/.test(name))
+
+    // Fast path: native netsh (~80ms total, avoids 1.5s PowerShell CIM cold start & 5s NDIS IPv6 NIC flap)
+    await Promise.all(
+      asciiAdapters.map(async (alias) => {
+        try {
+          await execFileAsync(
+            'netsh.exe',
+            ['interface', 'ipv4', 'set', 'dnsservers', `name=${alias}`, 'source=static', 'address=8.8.8.8', 'validate=no'],
+            { timeout: 5000 }
+          )
+          await execFileAsync(
+            'netsh.exe',
+            ['interface', 'ipv4', 'add', 'dnsservers', `name=${alias}`, 'address=1.1.1.1', 'index=2', 'validate=no'],
+            { timeout: 5000 }
+          ).catch(() => {})
+        } catch {
+          fallbackAdapters.push(alias)
+        }
+      })
+    )
+
+    if (fallbackAdapters.length > 0) {
+      const adaptersB64 = Buffer.from(JSON.stringify(fallbackAdapters), 'utf8').toString('base64')
+      const psScript = `
+        $names = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${adaptersB64}')) | ConvertFrom-Json
+        foreach ($name in @($names)) {
+          Set-DnsClientServerAddress -InterfaceAlias $name -ServerAddresses @('8.8.8.8','1.1.1.1') -ErrorAction SilentlyContinue
+        }
+      `
+      try {
+        await runPowerShell(psScript, 15000)
+      } catch {}
+    }
+  }
+
   public async applyAntiLeakLockdown(): Promise<void> {
     const logService = LogService.getInstance()
     const networkService = NetworkService.getInstance()
     logService.writeTechnicalLog('Applying DNS anti-leak lockdown and IPv6 isolation...', 'info', 'security')
-    const adapters = await networkService.getPhysicalAdapters()
 
+    // Run registry anti-leak flags (SMHNR + DisableParallelAandAAAA) in parallel with adapter DNS lockdown
+    const registryTask = Promise.all([
+      setRegistryDword('HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient', 'DisableSmartNameResolution', 1),
+      setRegistryDword('HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters', 'DisableParallelAandAAAA', 1)
+    ])
+
+    const adapters = await networkService.getPhysicalAdapters()
     if (adapters.length > 0) {
       // Save user's original DNS configuration (DHCP vs static) BEFORE modifying adapters
       try {
@@ -214,23 +240,10 @@ export class ResidentShieldService {
         }
       } catch {}
 
-      const adaptersB64 = Buffer.from(JSON.stringify(adapters), 'utf8').toString('base64')
-      const psScript = `
-        $names = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${adaptersB64}')) | ConvertFrom-Json
-        foreach ($name in @($names)) {
-          Disable-NetAdapterBinding -Name $name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
-          Set-DnsClientServerAddress -InterfaceAlias $name -ServerAddresses @('8.8.8.8','1.1.1.1') -ErrorAction SilentlyContinue
-        }
-      `
-      try {
-        await runPowerShell(psScript, 15000)
-      } catch {}
+      await this.applyAdapterDnsLockdown(adapters)
     }
 
-    // Disable Smart Multi-Homed Name Resolution (SMHNR) & Parallel A/AAAA
-    await setRegistryDword('HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient', 'DisableSmartNameResolution', 1)
-    await setRegistryDword('HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters', 'DisableParallelAandAAAA', 1)
-
+    await registryTask
     await networkService.flushDns()
     logService.addLog('Защита от утечек DNS включена.', 'success', 'security')
     logService.writeTechnicalLog(`DNS anti-leak applied to adapters: [${adapters.join(', ')}]`, 'info', 'security')
@@ -260,9 +273,7 @@ export class ResidentShieldService {
         } else {
           Set-DnsClientServerAddress -InterfaceAlias $item.alias -ResetServerAddresses -ErrorAction SilentlyContinue
         }
-        Enable-NetAdapterBinding -Name $item.alias -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
         Set-NetIPInterface -InterfaceAlias $item.alias -AddressFamily IPv4 -AutomaticMetric Enabled -ErrorAction SilentlyContinue
-        Set-NetIPInterface -InterfaceAlias $item.alias -AddressFamily IPv6 -AutomaticMetric Enabled -ErrorAction SilentlyContinue
       }
     `
   }
@@ -271,21 +282,64 @@ export class ResidentShieldService {
     const logService = LogService.getInstance()
     const networkService = NetworkService.getInstance()
     logService.writeTechnicalLog('Restoring regular DNS and network adapter settings...', 'info', 'security')
+
+    const registryTask = Promise.all([
+      setRegistryDword('HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient', 'DisableSmartNameResolution', 0),
+      setRegistryDword('HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters', 'DisableParallelAandAAAA', 0)
+    ])
+
     const adapters = await networkService.getPhysicalAdapters()
     const persisted = loadResidentState()
     const savedDns = savedDnsOverride || (this.savedDnsByAdapter.length > 0 ? this.savedDnsByAdapter : (persisted?.savedDnsByAdapter || []))
 
     if (adapters.length > 0) {
-      const psScript = this.buildRestoreNetworkScript(adapters, savedDns)
-      try {
-        await runPowerShell(psScript, 15000)
-      } catch {}
+      const savedMap = new Map<string, SavedAdapterDns>()
+      for (const entry of savedDns) {
+        savedMap.set(entry.interfaceAlias, entry)
+      }
+
+      const asciiAdapters = adapters.filter(name => /^[\x20-\x7E]+$/.test(name))
+      const fallbackAdapters = adapters.filter(name => !/^[\x20-\x7E]+$/.test(name))
+
+      await Promise.all(
+        asciiAdapters.map(async (alias) => {
+          const saved = savedMap.get(alias)
+          try {
+            if (saved && !saved.isDhcp && saved.serverAddresses.length > 0) {
+              await execFileAsync(
+                'netsh.exe',
+                ['interface', 'ipv4', 'set', 'dnsservers', `name=${alias}`, 'source=static', `address=${saved.serverAddresses[0]}`, 'validate=no'],
+                { timeout: 5000 }
+              )
+              for (let i = 1; i < saved.serverAddresses.length; i++) {
+                await execFileAsync(
+                  'netsh.exe',
+                  ['interface', 'ipv4', 'add', 'dnsservers', `name=${alias}`, `address=${saved.serverAddresses[i]}`, `index=${i + 1}`, 'validate=no'],
+                  { timeout: 5000 }
+                ).catch(() => {})
+              }
+            } else {
+              await execFileAsync(
+                'netsh.exe',
+                ['interface', 'ipv4', 'set', 'dnsservers', `name=${alias}`, 'source=dhcp'],
+                { timeout: 5000 }
+              )
+            }
+          } catch {
+            fallbackAdapters.push(alias)
+          }
+        })
+      )
+
+      if (fallbackAdapters.length > 0) {
+        const psScript = this.buildRestoreNetworkScript(fallbackAdapters, savedDns)
+        try {
+          await runPowerShell(psScript, 15000)
+        } catch {}
+      }
     }
 
-    // Restore SMHNR & Parallel A/AAAA registry flags
-    await setRegistryDword('HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient', 'DisableSmartNameResolution', 0)
-    await setRegistryDword('HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters', 'DisableParallelAandAAAA', 0)
-
+    await registryTask
     await networkService.flushDns()
     this.savedDnsByAdapter = []
     logService.addLog('Сетевые настройки и DNS возвращены в обычный режим.', 'success', 'security')
@@ -311,12 +365,11 @@ export class ResidentShieldService {
       savedRealZone: this.originalTimezone || fallbackRealZone || FALLBACK_TIMEZONE
     })
 
-    if (currentTz !== targetFakeZone) {
-      await this.setSystemTimezone(targetFakeZone)
-    }
-
-    await this.stopLfsvc()
-    await this.applyAntiLeakLockdown()
+    await Promise.all([
+      currentTz !== targetFakeZone ? this.setSystemTimezone(targetFakeZone) : Promise.resolve(true),
+      this.stopLfsvc(),
+      this.applyAntiLeakLockdown()
+    ])
   }
 
   public async disableResidentMode(targetRealZone?: string): Promise<void> {
@@ -327,12 +380,12 @@ export class ResidentShieldService {
     const candidateZones = [persisted?.savedRealZone, this.originalTimezone, targetRealZone, FALLBACK_TIMEZONE]
     const restoreTz = candidateZones.find(z => z && isValidWindowsTimezoneId(z)) || FALLBACK_TIMEZONE
     const currentTz = await this.getSystemTimezone()
-    if (currentTz !== restoreTz) {
-      await this.setSystemTimezone(restoreTz)
-    }
 
-    await this.startLfsvc()
-    await this.restoreRegularNetwork(persisted?.savedDnsByAdapter)
+    await Promise.all([
+      currentTz !== restoreTz ? this.setSystemTimezone(restoreTz) : Promise.resolve(true),
+      this.startLfsvc(),
+      this.restoreRegularNetwork(persisted?.savedDnsByAdapter)
+    ])
 
     this.residentActive = false
     this.originalTimezone = null

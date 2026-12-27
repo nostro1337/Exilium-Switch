@@ -140,4 +140,29 @@ describe('ResidentShieldService Security, DNS Backup & Full Rollback', () => {
     expect(decodedScript).toContain('Get-NetAdapter -Physical')
     expect(decodedScript).toContain('ResetServerAddresses')
   })
+
+  it('should use fast native netsh for ASCII adapters and PowerShell fallback for Cyrillic adapters during lockdown/restore', async () => {
+    vi.spyOn(NetworkService.getInstance(), 'getPhysicalAdapters').mockResolvedValue(['Ethernet', 'Беспроводная сеть'])
+    vi.spyOn(NetworkService.getInstance(), 'getAdapterDnsConfigs').mockResolvedValue([
+      { interfaceAlias: 'Ethernet', isDhcp: true, serverAddresses: ['192.168.0.1'] },
+      { interfaceAlias: 'Беспроводная сеть', isDhcp: false, serverAddresses: ['10.10.0.10'] }
+    ])
+
+    await residentService.applyAntiLeakLockdown()
+
+    const execCalls = vi.mocked(execModule.execFileAsync).mock.calls
+    expect(execCalls.some(([bin, args]) => bin === 'netsh.exe' && args.includes('name=Ethernet') && args.includes('address=8.8.8.8'))).toBe(true)
+    expect(execCalls.some(([bin, args]) => bin === 'netsh.exe' && args.includes('name=Ethernet') && args.includes('address=1.1.1.1'))).toBe(true)
+    // Cyrillic adapter falls back to UTF-8 PowerShell
+    expect(execModule.runPowerShell).toHaveBeenCalled()
+
+    vi.mocked(execModule.execFileAsync).mockClear()
+    vi.mocked(execModule.runPowerShell).mockClear()
+
+    await residentService.restoreRegularNetwork()
+
+    const restoreCalls = vi.mocked(execModule.execFileAsync).mock.calls
+    expect(restoreCalls.some(([bin, args]) => bin === 'netsh.exe' && args.includes('name=Ethernet') && args.includes('source=dhcp'))).toBe(true)
+    expect(execModule.runPowerShell).toHaveBeenCalled()
+  })
 })

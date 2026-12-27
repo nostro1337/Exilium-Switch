@@ -7,7 +7,7 @@
 **Личный сетевой pet-проект для Windows 10/11 и Ubuntu Linux VPS**  
 *Управление туннелями `sing-box` (Wintun), Split-Tunneling для сетей Active Directory и диагностика рабочей станции*
 
-[![Release](https://img.shields.io/badge/Release-v2.0.4-27272a.svg?style=flat-square)](https://github.com/nostro1337/Exilium-Switch/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v2.0.6-27272a.svg?style=flat-square)](https://github.com/nostro1337/Exilium-Switch/releases/latest)
 [![Platform](https://img.shields.io/badge/OS-Windows%2010%20%7C%2011-18181b.svg?style=flat-square)]()
 [![Server](https://img.shields.io/badge/VPS-Ubuntu%20Linux%20%7C%20Xray%20%7C%20Nginx-3f3f46.svg?style=flat-square)]()
 [![License](https://img.shields.io/badge/License-MIT-52525b.svg?style=flat-square)](LICENSE)

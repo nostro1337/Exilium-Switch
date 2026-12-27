@@ -8,7 +8,7 @@ exports.default = async function (context) {
   const appOutDir = context.appOutDir;
   const exePath = path.join(appOutDir, 'Exilium Switch.exe');
   const iconPath = path.resolve(__dirname, '../build/icon.ico');
-  const version = context.packager?.appInfo?.version || '2.0.5';
+  const version = context.packager?.appInfo?.version || '2.0.6';
 
   // Ensure app-update.yml exists in resources
   const updateYmlSource = path.resolve(__dirname, '../build/app-update.yml');
@@ -30,47 +30,63 @@ exports.default = async function (context) {
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(resDir, trayName));
   }
 
-  // Find rcedit-x64.exe
-  let rceditPath = null;
-  const cacheBase = path.join(process.env.LOCALAPPDATA || '', 'electron-builder/Cache');
-  function findRcedit(dir) {
-    if (!fs.existsSync(dir)) return null;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        const found = findRcedit(full);
-        if (found) return found;
-      } else if (entry.name === 'rcedit-x64.exe') {
-        return full;
+  // Find rcedit-x64.exe (prefer local node_modules/rcedit over ephemeral electron-builder cache)
+  const localRcedit = path.resolve(__dirname, '../node_modules/rcedit/bin/rcedit-x64.exe');
+  let rceditPath = fs.existsSync(localRcedit) ? localRcedit : null;
+
+  if (!rceditPath) {
+    const cacheBase = path.join(process.env.LOCALAPPDATA || '', 'electron-builder/Cache');
+    function findRcedit(dir) {
+      if (!fs.existsSync(dir)) return null;
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const found = findRcedit(full);
+          if (found) return found;
+        } else if (entry.name === 'rcedit-x64.exe') {
+          return full;
+        }
       }
+      return null;
     }
-    return null;
+    rceditPath = findRcedit(cacheBase);
   }
 
-  rceditPath = findRcedit(cacheBase);
+  if (!rceditPath || !fs.existsSync(exePath)) {
+    throw new Error(`[afterPack] Required rcedit (${rceditPath}) or exe (${exePath}) not found! Refusing to ship unpatched executable without requireAdministrator manifest.`);
+  }
 
-  if (rceditPath && fs.existsSync(exePath)) {
-    console.log(`[afterPack] Patching icon, manifest (requireAdministrator), and metadata on ${exePath}...`);
+  console.log(`[afterPack] Patching icon, manifest (requireAdministrator), and metadata on ${exePath} using ${rceditPath}...`);
+  const rceditArgs = [
+    exePath,
+    '--set-icon', iconPath,
+    '--set-requested-execution-level', 'requireAdministrator',
+    '--set-version-string', 'FileDescription', 'Exilium Switch',
+    '--set-version-string', 'ProductName', 'Exilium Switch',
+    '--set-version-string', 'CompanyName', 'Nostro',
+    '--set-version-string', 'LegalCopyright', 'Copyright © 2026 Nostro',
+    '--set-version-string', 'OriginalFilename', 'Exilium Switch.exe',
+    '--set-version-string', 'InternalName', 'Exilium Switch',
+    '--set-product-version', version,
+    '--set-file-version', version
+  ];
+
+  let patched = false;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      execFileSync(rceditPath, [
-        exePath,
-        '--set-icon', iconPath,
-        '--set-requested-execution-level', 'requireAdministrator',
-        '--set-version-string', 'FileDescription', 'Exilium Switch',
-        '--set-version-string', 'ProductName', 'Exilium Switch',
-        '--set-version-string', 'CompanyName', 'Nostro',
-        '--set-version-string', 'LegalCopyright', 'Copyright © 2026 Nostro',
-        '--set-version-string', 'OriginalFilename', 'Exilium Switch.exe',
-        '--set-version-string', 'InternalName', 'Exilium Switch',
-        '--set-product-version', version,
-        '--set-file-version', version
-      ], { stdio: 'inherit' });
-      console.log('[afterPack] Successfully patched Exilium Switch.exe!');
+      execFileSync(rceditPath, rceditArgs, { stdio: 'inherit' });
+      patched = true;
+      console.log(`[afterPack] Successfully patched Exilium Switch.exe (attempt ${attempt})!`);
+      break;
     } catch (err) {
-      console.error('[afterPack] Error patching with rcedit:', err.message);
+      lastErr = err;
+      console.warn(`[afterPack] rcedit attempt ${attempt} failed: ${err.message}. Retrying...`);
+      await new Promise(r => setTimeout(r, 600));
     }
-  } else {
-    console.warn(`[afterPack] rcedit (${rceditPath}) or exe (${exePath}) not found!`);
+  }
+  if (!patched) {
+    throw new Error(`[afterPack] Failed to patch Exilium Switch.exe after 3 attempts: ${lastErr?.message}`);
   }
 };
